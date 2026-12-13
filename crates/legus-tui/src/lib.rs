@@ -258,7 +258,7 @@ pub async fn run(provider_name: Option<&str>, session_id: Option<&str>) -> Resul
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
-    let result = (|| -> Result<()> {
+    let result = (async || -> Result<()> {
         let config = AppConfig::load().context("Gagal memuat konfigurasi")?;
         let registry =
             ProviderRegistry::from_config(&config).context("Gagal menginisialisasi provider")?;
@@ -267,7 +267,6 @@ pub async fn run(provider_name: Option<&str>, session_id: Option<&str>) -> Resul
         let tool_registry = Arc::new(default_tool_registry());
         let registry = Arc::new(registry);
 
-        let rt = tokio::runtime::Runtime::new().context("Gagal membuat runtime tokio")?;
 
         let pname = provider_name
             .unwrap_or_else(|| registry.default(&config).map(|p| p.name()).unwrap_or("default"));
@@ -277,13 +276,16 @@ pub async fn run(provider_name: Option<&str>, session_id: Option<&str>) -> Resul
 
         let mut app = App::new(&pname, &sid);
 
+        // Pastikan baris sesi ada sebelum menyimpan pesan (foreign key).
+        session_store.ensure_session(&sid)?;
+
         // Muat pesan dari sesi yang ada
         let existing = session_store.get_messages(&sid)?;
         for m in &existing {
             app.push_message(&m.role, &m.content);
         }
 
-        rt.block_on(async {
+        (async {
             let (tx, mut rx) = mpsc::unbounded_channel::<UiEvent>();
 
             loop {
@@ -424,9 +426,10 @@ pub async fn run(provider_name: Option<&str>, session_id: Option<&str>) -> Resul
                 render(&app, &mut terminal)?;
             }
             Ok::<(), anyhow::Error>(())
-        })?;
+        })
+        .await?;
         Ok(())
-    })();
+    })().await;
 
     // Restore terminal
     let _ = disable_raw_mode();

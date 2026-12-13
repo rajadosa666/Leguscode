@@ -132,9 +132,6 @@ pub async fn run_agent(
         // Tidak ada tool call: ini jawaban final.
         if let Some(text) = &completion.text {
             all_messages.push(Message::assistant(text));
-            if let Some(ref tx) = tx {
-                let _ = tx.send(UiEvent::Messages(all_messages.clone()));
-            }
             return Ok((text.clone(), all_messages));
         }
 
