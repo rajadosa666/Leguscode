@@ -121,6 +121,66 @@ fn write_file(args: Value) -> Result<ToolResult> {
     })
 }
 
+/// Ganti blok teks. Cocok persis dulu; bila gagal, cocokkan per baris dengan
+/// mengabaikan spasi di awal/akhir baris agar model tidak perlu menyalin
+/// indentasi dengan tepat.
+fn replace_fuzzy(content: &str, old: &str, new: &str) -> Option<String> {
+    if content.contains(old) {
+        return Some(content.replace(old, new));
+    }
+
+    let old_lines: Vec<&str> = old.lines().map(|l| l.trim()).filter(|l| !l.is_empty()).collect();
+    if old_lines.is_empty() {
+        return None;
+    }
+    let content_lines: Vec<&str> = content.lines().collect();
+
+    // Cari jendela baris yang isinya sama setelah di-trim.
+    'outer: for start in 0..content_lines.len() {
+        if content_lines[start].trim() != old_lines[0] {
+            continue;
+        }
+        let mut idx = 0;
+        let mut line_no = start;
+        // Mencocokkan hanya baris yang tidak kosong, melewati baris kosong.
+        while idx < old_lines.len() {
+            if line_no >= content_lines.len() {
+                continue 'outer;
+            }
+            let trimmed = content_lines[line_no].trim();
+            if trimmed.is_empty() {
+                line_no += 1;
+                continue;
+            }
+            if trimmed != old_lines[idx] {
+                continue 'outer;
+            }
+            idx += 1;
+            line_no += 1;
+        }
+
+        // Bangun hasil: baris sebelum start, teks baru, baris setelah end.
+        let mut out = String::new();
+        for l in &content_lines[..start] {
+            out.push_str(l);
+            out.push('\n');
+        }
+        out.push_str(new);
+        if !new.ends_with('\n') {
+            out.push('\n');
+        }
+        for l in &content_lines[line_no..] {
+            out.push_str(l);
+            out.push('\n');
+        }
+        if !content.ends_with('\n') && out.ends_with('\n') {
+            out.pop();
+        }
+        return Some(out);
+    }
+    None
+}
+
 fn edit_file(args: Value) -> Result<ToolResult> {
     let path = args
         .get("path")
@@ -139,11 +199,11 @@ fn edit_file(args: Value) -> Result<ToolResult> {
     let mut content = std::fs::read_to_string(&p)
         .with_context(|| format!("Gagal membaca {}", p.display()))?;
 
-    if !content.contains(old_str) {
-        return Err(anyhow::anyhow!("Tidak dapat menemukan teks lama dalam {}", p.display()));
-    }
+    let updated = replace_fuzzy(&content, old_str, new_str).ok_or_else(|| {
+        anyhow::anyhow!("Tidak dapat menemukan teks lama dalam {}", p.display())
+    })?;
 
-    content = content.replace(old_str, new_str);
+    content = updated;
     std::fs::write(&p, &content).with_context(|| format!("Gagal menulis {}", p.display()))?;
 
     Ok(ToolResult {
@@ -234,6 +294,62 @@ fn grep_files(args: Value) -> Result<ToolResult> {
     })
 }
 
+/// Subperintah git yang diizinkan. Operasi destruktif dan yang mengubah
+/// remote sengaja tidak ada di daftar.
+const GIT_ALLOWED: [&str; 8] = ["status", "diff", "log", "show", "add", "commit", "branch", "rev-parse"];
+
+fn git_tool(args: Value) -> Result<ToolResult> {
+    let list = args
+        .get("args")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| anyhow::anyhow!("'args' (array string) diperlukan untuk tool git"))?;
+
+    let mut argv: Vec<String> = Vec::new();
+    for a in list {
+        let s = a
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("setiap argumen git harus string"))?;
+        // Tolak argumen yang bisa menyuntik perintah atau menimpa berkas.
+        if s.contains(|c: char| ";&|`$><\n".contains(c)) {
+            return Err(anyhow::anyhow!("argumen git tidak aman: {s}"));
+        }
+        argv.push(s.to_string());
+    }
+
+    let Some(sub) = argv.first() else {
+        return Err(anyhow::anyhow!("argumen git kosong"));
+    };
+    if !GIT_ALLOWED.contains(&sub.as_str()) {
+        return Err(anyhow::anyhow!(
+            "subperintah git '{sub}' tidak diizinkan. Yang boleh: {}",
+            GIT_ALLOWED.join(", ")
+        ));
+    }
+
+    let output = std::process::Command::new("git")
+        .args(&argv)
+        .output()
+        .map_err(|e| anyhow::anyhow!("Gagal menjalankan git: {e}"))?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let mut out = String::new();
+    if !stdout.trim().is_empty() {
+        out.push_str(stdout.trim_end());
+    }
+    if !stderr.trim().is_empty() {
+        if !out.is_empty() {
+            out.push_str("\n--- STDERR ---\n");
+        }
+        out.push_str(stderr.trim_end());
+    }
+
+    Ok(ToolResult {
+        success: output.status.success(),
+        output: if out.is_empty() { "(tidak ada output)".to_string() } else { out },
+    })
+}
+
 pub fn default_tools() -> ToolRegistry {
     let mut registry = ToolRegistry::new();
 
@@ -315,12 +431,74 @@ pub fn default_tools() -> ToolRegistry {
         Box::new(grep_files),
     );
 
+    registry.register(
+        ToolDef {
+            name: "git".to_string(),
+            description: "Jalankan perintah git yang aman (status, diff, log, show, add, commit, branch, rev-parse)".to_string(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "args": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Argumen git, misal [\"status\", \"--short\"]"
+                    }
+                },
+                "required": ["args"]
+            }),
+        },
+        Box::new(git_tool),
+    );
+
     registry
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_replace_fuzzy_exact_match() {
+        let out = replace_fuzzy("a\nb\nc\n", "b", "B").unwrap();
+        assert_eq!(out, "a\nB\nc\n");
+    }
+
+    #[test]
+    fn test_replace_fuzzy_ignores_indentation() {
+        let content = "fn main() {\n    let x = 1;\n    let y = 2;\n}\n";
+        // Model mengirim tanpa indentasi yang sama.
+        let old = "let x = 1;\nlet y = 2;";
+        let new = "    let x = 10;\n    let y = 20;";
+        let out = replace_fuzzy(content, old, new).unwrap();
+        assert!(out.contains("let x = 10;"));
+        assert!(!out.contains("let x = 1;"));
+        assert!(out.starts_with("fn main() {"));
+        assert!(out.trim_end().ends_with('}'));
+    }
+
+    #[test]
+    fn test_replace_fuzzy_returns_none_when_absent() {
+        assert!(replace_fuzzy("abc\n", "zzz", "yyy").is_none());
+    }
+
+    #[test]
+    fn test_git_rejects_disallowed_subcommand() {
+        let r = git_tool(serde_json::json!({"args": ["push", "origin", "main"]}));
+        assert!(r.is_err());
+        assert!(r.unwrap_err().to_string().contains("tidak diizinkan"));
+    }
+
+    #[test]
+    fn test_git_rejects_shell_metacharacters() {
+        let r = git_tool(serde_json::json!({"args": ["status", ";rm -rf /"]}));
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn test_git_status_runs_in_repo() {
+        let r = git_tool(serde_json::json!({"args": ["rev-parse", "--is-inside-work-tree"]})).unwrap();
+        assert!(r.output.contains("true"));
+    }
 
     #[test]
     fn test_validate_path_rejects_absolute() {

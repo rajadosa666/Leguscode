@@ -27,6 +27,26 @@ pub enum UiEvent {
     Error(String),
 }
 
+/// Susun system prompt: instruksi dasar ditambah aturan proyek dari AGENTS.md.
+fn system_prompt() -> String {
+    let mut prompt = SYSTEM_PROMPT.to_string();
+    for name in ["AGENTS.md", "AGENT.md"] {
+        if let Ok(extra) = std::fs::read_to_string(name) {
+            let extra = extra.trim();
+            if !extra.is_empty() {
+                prompt.push_str("\n\n=== ATURAN PROYEK (");
+                prompt.push_str(name);
+                prompt.push_str(") ===\n");
+                // Batasi agar tidak membanjiri context window.
+                let limited: String = extra.chars().take(4000).collect();
+                prompt.push_str(&limited);
+                break;
+            }
+        }
+    }
+    prompt
+}
+
 /// Eksekusi agent loop dengan streaming events via channel.
 pub async fn run_agent(
     prompt: &str,
@@ -44,7 +64,7 @@ pub async fn run_agent(
 
     let mut all_messages = messages;
     if !all_messages.iter().any(|m| m.role == "system") {
-        all_messages.insert(0, Message::system(SYSTEM_PROMPT));
+        all_messages.insert(0, Message::system(&system_prompt()));
     }
     all_messages.push(Message::user(prompt));
 
@@ -236,6 +256,23 @@ mod tests {
         assert!(all
             .iter()
             .any(|m| m.role == "assistant" && m.tool_calls.is_some()));
+    }
+
+    #[test]
+    fn test_system_prompt_includes_agents_md() {
+        // Ditulis di direktori kerja saat test; dibersihkan setelahnya.
+        let path = "AGENTS.md";
+        let existed = std::path::Path::new(path).exists();
+        if !existed {
+            std::fs::write(path, "Selalu pakai bahasa Indonesia.").unwrap();
+        }
+        let prompt = system_prompt();
+        if !existed {
+            let _ = std::fs::remove_file(path);
+        }
+        assert!(prompt.contains("Legus"));
+        assert!(prompt.contains("ATURAN PROYEK"));
+        assert!(prompt.contains("bahasa Indonesia"));
     }
 
     #[tokio::test]

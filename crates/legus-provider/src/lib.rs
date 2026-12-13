@@ -11,6 +11,14 @@ use legus_config::{ProviderConfig, ProviderType};
 /// Callback untuk potongan teks saat streaming. Dipanggil per delta dari provider.
 pub type DeltaFn<'a> = &'a (dyn Fn(String) + Send + Sync);
 
+/// Jumlah percobaan maksimum saat provider membalas error sementara.
+const MAX_ATTEMPTS: u32 = 3;
+
+/// Jeda sebelum percobaan ulang: 500ms, lalu 1s.
+fn backoff_delay(attempt: u32) -> Duration {
+    Duration::from_millis(500 * 2u64.pow(attempt.saturating_sub(1)))
+}
+
 /// Pesan dalam percakapan LLM.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Message {
@@ -250,18 +258,28 @@ impl OpenAICompatibleProvider {
 
     async fn send(&self, body: Value) -> Result<reqwest::Response> {
         let url = format!("{}/chat/completions", self.base_url);
-        let mut req = self.client.post(&url).json(&body);
-        if let Some(ref key) = self.api_key {
-            req = req.bearer_auth(key);
-        }
-        let resp = tokio::time::timeout(self.timeout, req.send())
-            .await
-            .context("Waktu habis saat mengirim permintaan ke provider")?
-            .context("Gagal mengirim permintaan ke provider")?;
 
-        if !resp.status().is_success() {
+        for attempt in 1..=MAX_ATTEMPTS {
+            let mut req = self.client.post(&url).json(&body);
+            if let Some(ref key) = self.api_key {
+                req = req.bearer_auth(key);
+            }
+            let resp = tokio::time::timeout(self.timeout, req.send())
+                .await
+                .context("Waktu habis saat mengirim permintaan ke provider")?
+                .context("Gagal mengirim permintaan ke provider")?;
+
             let status = resp.status();
+            if status.is_success() {
+                return Ok(resp);
+            }
+
             let text = resp.text().await.unwrap_or_default();
+            let retryable = matches!(status.as_u16(), 408 | 409 | 429 | 500 | 502 | 503 | 504);
+            if retryable && attempt < MAX_ATTEMPTS {
+                tokio::time::sleep(backoff_delay(attempt)).await;
+                continue;
+            }
             return Err(anyhow::anyhow!(
                 "Provider {} mengembalikan status {}: {}",
                 self.name,
@@ -269,7 +287,8 @@ impl OpenAICompatibleProvider {
                 text
             ));
         }
-        Ok(resp)
+
+        unreachable!("loop retry selalu mengembalikan hasil")
     }
 
     /// Jalur streaming: baca SSE, panggil callback per delta teks.
@@ -536,32 +555,45 @@ impl Provider for AnthropicProvider {
         }
 
         let url = format!("{}/messages", self.base_url);
-        let resp = tokio::time::timeout(
-            self.timeout,
-            self.client
-                .post(&url)
-                .header("x-api-key", &self.api_key)
-                .header("anthropic-version", "2023-06-01")
-                .json(&body)
-                .send(),
-        )
-        .await
-        .context("Waktu habis saat mengirim permintaan ke Anthropic")?
-        .context("Gagal mengirim permintaan ke Anthropic")?;
+        let mut last_error = String::new();
+        for attempt in 1..=MAX_ATTEMPTS {
+            let resp = tokio::time::timeout(
+                self.timeout,
+                self.client
+                    .post(&url)
+                    .header("x-api-key", &self.api_key)
+                    .header("anthropic-version", "2023-06-01")
+                    .json(&body)
+                    .send(),
+            )
+            .await
+            .context("Waktu habis saat mengirim permintaan ke Anthropic")?
+            .context("Gagal mengirim permintaan ke Anthropic")?;
 
-        let status = resp.status();
-        let raw = resp.text().await.context("Gagal membaca respons Anthropic")?;
-        if !status.is_success() {
-            return Err(anyhow::anyhow!(
-                "Provider {} mengembalikan status {}: {}",
-                self.name,
-                status,
-                raw
-            ));
+            let status = resp.status();
+            let raw = resp.text().await.context("Gagal membaca respons Anthropic")?;
+            if status.is_success() {
+                return self.parse_anthropic(&raw, on_delta);
+            }
+
+            let retryable = matches!(status.as_u16(), 408 | 409 | 429 | 500 | 502 | 503 | 504);
+            last_error = format!("Provider {} mengembalikan status {}: {}", self.name, status, raw);
+            if retryable && attempt < MAX_ATTEMPTS {
+                tokio::time::sleep(backoff_delay(attempt)).await;
+                continue;
+            }
+            break;
         }
 
+        Err(anyhow::anyhow!(last_error))
+    }
+}
+
+impl AnthropicProvider {
+    /// Urai respons Anthropic menjadi Completion.
+    fn parse_anthropic(&self, raw: &str, on_delta: Option<DeltaFn<'_>>) -> Result<Completion> {
         let value: Value =
-            serde_json::from_str(&raw).context("Gagal menguraikan respons Anthropic")?;
+            serde_json::from_str(raw).context("Gagal menguraikan respons Anthropic")?;
         let blocks = value
             .get("content")
             .and_then(|c| c.as_array())
@@ -687,6 +719,13 @@ mod tests {
         let v = serde_json::to_value(&m).unwrap();
         assert_eq!(v["tool_call_id"], "call_9");
         assert_eq!(v["role"], "tool");
+    }
+
+    #[test]
+    fn test_backoff_grows_exponentially() {
+        assert_eq!(backoff_delay(1).as_millis(), 500);
+        assert_eq!(backoff_delay(2).as_millis(), 1000);
+        assert_eq!(backoff_delay(3).as_millis(), 2000);
     }
 
     #[test]
