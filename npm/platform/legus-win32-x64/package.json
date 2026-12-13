@@ -1,5 +1,5 @@
 {
-  "name": "legus-win32-x64",
+  "name": "@wahanggaaa/legus-win32-x64",
   "version": "0.1.0",
   "description": "Binary legus untuk Windows x64 (MSVC)",
   "license": "MIT",
