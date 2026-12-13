@@ -59,9 +59,16 @@ pub struct ToolCall {
     pub arguments: Value,
 }
 
-/// Definisi tool yang diketahui model.
+/// Definisi tool yang diketahui model (format OpenAI/Groq).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Tool {
+    pub r#type: String,
+    pub function: ToolFunction,
+}
+
+/// Bagian function dari sebuah tool definition.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolFunction {
     pub name: String,
     pub description: String,
     pub parameters: Value,
@@ -154,7 +161,6 @@ impl Provider for OpenAICompatibleProvider {
                 serde_json::json!({
                     "role": m.role,
                     "content": m.content,
-                    "type": "text",
                 })
             })
             .collect();

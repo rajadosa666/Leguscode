@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use legus_config::AppConfig;
-use legus_provider::{Message, ProviderRegistry, Tool};
+use legus_provider::{Message, ProviderRegistry, Tool, ToolFunction};
 use legus_tools::ToolRegistry;
 use tokio::sync::mpsc;
 
@@ -42,10 +42,17 @@ pub async fn run_agent(
     all_messages.push(Message::user(prompt));
 
     let tools: Vec<Tool> = tool_registry
-        .list()
-        .into_iter()
-        .map(|td| Tool { name: td.name, description: td.description, parameters: td.parameters })
-        .collect();
+            .list()
+            .into_iter()
+            .map(|td| Tool {
+                r#type: "function".to_string(),
+                function: ToolFunction {
+                    name: td.name,
+                    description: td.description,
+                    parameters: td.parameters,
+                },
+            })
+            .collect();
 
     for _iteration in 0..MAX_ITERATIONS {
         if let Some(ref tx) = tx {
