@@ -1,0 +1,42 @@
+name: Bersihkan paket npm sisa
+
+# Sekali pakai: menghapus paket percobaan yang tidak dipakai lagi.
+# Jalankan manual dari tab Actions. Bisa dihapus setelah bersih.
+on:
+  workflow_dispatch:
+
+jobs:
+  unpublish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Pasang Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          registry-url: https://registry.npmjs.org
+
+      # Urutan penting: paket platform lebih dulu, launcher setelahnya,
+      # supaya tidak ada dependensi yang menggantung.
+      - name: Hapus paket percobaan
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set +e
+          for pkg in \
+            "@wahanggaaa/legus-win32-x64" \
+            "@wahanggaaa/legus" \
+            "legus-win32-x64"
+          do
+            echo "== unpublish $pkg =="
+            npm unpublish "$pkg" --force 2>&1 | tail -5
+            echo "exit: $?"
+          done
+
+      # Placeholder staged di leguscode tidak dipakai; latest sudah 0.1.3.
+      - name: Hapus versi placeholder leguscode
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set +e
+          npm unpublish "leguscode@0.0.0-stage" --force 2>&1 | tail -5
+          echo "exit: $?"
