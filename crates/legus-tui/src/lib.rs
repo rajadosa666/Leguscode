@@ -83,6 +83,18 @@ impl App {
     }
 }
 
+/// Ambil pesan baru untuk ditampilkan/di-simpan dari hasil agent.
+///
+/// Membuang system prompt, pesan yang sudah ada sebelumnya, dan prompt user
+/// yang sudah ditampilkan saat Enter ditekan.
+fn new_messages_since(all: Vec<Message>, existing_count: usize) -> Vec<Message> {
+    all.into_iter()
+        .filter(|m| m.role != "system")
+        .skip(existing_count)
+        .skip(1)
+        .collect()
+}
+
 /// Render seluruh layar TUI.
 fn render(
     app: &App,
@@ -298,6 +310,16 @@ pub async fn run(provider_name: Option<&str>, session_id: Option<&str>) -> Resul
                                 let prompt = app.input.trim().to_string();
                                 if !prompt.is_empty() && !app.agent_running {
                                     app.push_message("user", &prompt);
+                                    // Simpan pesan user sekarang; hasil agent nanti
+                                    // hanya membawa pesan setelah prompt ini.
+                                    let _ = session_store.add_message(
+                                        &app.session_id,
+                                        "user",
+                                        &prompt,
+                                    );
+                                    // Kosongkan input setelah dikirim.
+                                    app.input.clear();
+                                    app.cursor_pos = 0;
                                     app.agent_running = true;
                                     app.status = "thinking...".to_string();
                                     app.assistant_partial.clear();
@@ -341,12 +363,12 @@ pub async fn run(provider_name: Option<&str>, session_id: Option<&str>) -> Resul
                                         .await
                                         {
                                             Ok((_, all_messages)) => {
-                                                let _ = tx_done.send(UiEvent::Messages(
-                                                    all_messages
-                                                        .into_iter()
-                                                        .skip(existing_count)
-                                                        .collect(),
-                                                ));
+                                                // Buang system prompt dan prompt user
+                                                // yang sudah disimpan/ditampilkan,
+                                                // sisakan hanya balasan baru.
+                                                let new_msgs =
+                                                    new_messages_since(all_messages, existing_count);
+                                                let _ = tx_done.send(UiEvent::Messages(new_msgs));
                                             }
                                             Err(e) => {
                                                 let _ = tx_done.send(UiEvent::Error(format!(
@@ -406,4 +428,59 @@ pub async fn run(provider_name: Option<&str>, session_id: Option<&str>) -> Resul
     let _ = terminal.show_cursor();
 
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn msg(role: &str, content: &str) -> Message {
+        match role {
+            "user" => Message::user(content),
+            "assistant" => Message::assistant(content),
+            "system" => Message::system(content),
+            _ => Message::tool(content, ""),
+        }
+    }
+
+    #[test]
+    fn test_new_messages_skips_system_history_and_echoed_user() {
+        // Riwayat lama berisi 2 pesan. Agent menambah system + user + assistant.
+        let all = vec![
+            msg("system", "sys"),
+            msg("user", "lama1"),
+            msg("assistant", "lama2"),
+            msg("user", "baru"),
+            msg("assistant", "jawaban"),
+        ];
+        let out = new_messages_since(all, 2);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].role, "assistant");
+        assert_eq!(out[0].content, "jawaban");
+    }
+
+    #[test]
+    fn test_new_messages_without_history() {
+        let all = vec![
+            msg("system", "sys"),
+            msg("user", "halo"),
+            msg("assistant", "hai"),
+        ];
+        let out = new_messages_since(all, 0);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].content, "hai");
+    }
+
+    #[test]
+    fn test_new_messages_keeps_tool_results() {
+        let all = vec![
+            msg("system", "sys"),
+            msg("user", "baca"),
+            msg("tool", "isi file"),
+            msg("assistant", "selesai"),
+        ];
+        let out = new_messages_since(all, 0);
+        let roles: Vec<&str> = out.iter().map(|m| m.role.as_str()).collect();
+        assert_eq!(roles, vec!["tool", "assistant"]);
+    }
 }
