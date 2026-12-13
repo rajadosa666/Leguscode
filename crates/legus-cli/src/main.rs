@@ -39,6 +39,10 @@ enum Commands {
         /// Izinkan agent menjalankan perintah shell tanpa konfirmasi
         #[arg(long)]
         allow_shell: bool,
+
+        /// Lanjutkan sesi yang terakhir dipakai
+        #[arg(long = "continue", short = 'c')]
+        continue_last: bool,
     },
 
     /// Jalankan TUI interaktif
@@ -50,6 +54,10 @@ enum Commands {
         /// ID sesi untuk dimuat
         #[arg(long)]
         session: Option<String>,
+
+        /// Lanjutkan sesi yang terakhir dipakai
+        #[arg(long = "continue", short = 'c')]
+        continue_last: bool,
     },
 
     /// Kelola sesi tersimpan
@@ -78,11 +86,20 @@ async fn main() -> Result<()> {
     let tool_registry = default_tool_registry();
 
     match cli.command {
-        Commands::Run { prompt, provider, session, stream, allow_shell } => {
+        Commands::Run { prompt, provider, session, stream, allow_shell, continue_last } => {
             // Muat pesan dari sesi yang ada
-            let sid = session
-                .clone()
-                .unwrap_or_else(|| Uuid::new_v4().to_string());
+            let sid = if let Some(id) = session.clone() {
+                id
+            } else if continue_last {
+                session_store
+                    .list_sessions()?
+                    .into_iter()
+                    .next()
+                    .map(|(id, _)| id)
+                    .unwrap_or_else(|| Uuid::new_v4().to_string())
+            } else {
+                Uuid::new_v4().to_string()
+            };
 
             // Pastikan sesi sudah ada di database
             session_store.ensure_session(&sid)?;
@@ -149,8 +166,15 @@ async fn main() -> Result<()> {
             println!("{}", result);
             Ok(())
         }
-        Commands::Tui { provider, session } => {
-            legus_tui::run(provider.as_deref(), session.as_deref()).await
+        Commands::Tui { provider, session, continue_last } => {
+            let sid = if session.is_some() {
+                session.clone()
+            } else if continue_last {
+                session_store.list_sessions()?.into_iter().next().map(|(id, _)| id)
+            } else {
+                None
+            };
+            legus_tui::run(provider.as_deref(), sid.as_deref()).await
         }
         Commands::Sessions { delete } => {
             match delete {

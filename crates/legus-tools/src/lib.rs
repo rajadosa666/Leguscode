@@ -404,6 +404,42 @@ fn run_bash(args: Value) -> Result<ToolResult> {
     })
 }
 
+/// Cari berkas berdasarkan pola glob, misal `**/*.rs`.
+fn glob_tool(args: Value) -> Result<ToolResult> {
+    let pattern = args
+        .get("pattern")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow::anyhow!("'pattern' diperlukan untuk tool glob"))?;
+
+    const SKIP: [&str; 5] = [".git/", "target/", "node_modules/", ".harness/", "dist/"];
+    const MAX: usize = 200;
+
+    let mut out: Vec<String> = Vec::new();
+    let entries = glob::glob(pattern)
+        .map_err(|e| anyhow::anyhow!("Pola glob tidak valid: {e}"))?;
+
+    for entry in entries.flatten() {
+        let s = entry.to_string_lossy().to_string();
+        if entry.is_dir() || SKIP.iter().any(|k| s.contains(k)) {
+            continue;
+        }
+        out.push(s);
+        if out.len() >= MAX {
+            break;
+        }
+    }
+    out.sort();
+
+    Ok(ToolResult {
+        success: true,
+        output: if out.is_empty() {
+            "Tidak ada berkas yang cocok.".to_string()
+        } else {
+            out.join("\n")
+        },
+    })
+}
+
 pub fn default_tools() -> ToolRegistry {
     let mut registry = ToolRegistry::new();
 
@@ -519,6 +555,21 @@ pub fn default_tools() -> ToolRegistry {
         Box::new(run_bash),
     );
 
+    registry.register(
+        ToolDef {
+            name: "glob".to_string(),
+            description: "Cari berkas dengan pola glob, misal **/*.rs".to_string(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "pattern": { "type": "string", "description": "Pola glob relatif terhadap direktori kerja" }
+                },
+                "required": ["pattern"]
+            }),
+        },
+        Box::new(glob_tool),
+    );
+
     registry
 }
 
@@ -548,6 +599,21 @@ mod tests {
     #[test]
     fn test_replace_fuzzy_returns_none_when_absent() {
         assert!(replace_fuzzy("abc\n", "zzz", "yyy").is_none());
+    }
+
+    #[test]
+    fn test_glob_finds_rust_files_and_skips_target() {
+        let r = glob_tool(serde_json::json!({"pattern": "**/*.rs"})).unwrap();
+        assert!(r.success);
+        // Test berjalan di direktori crate, jadi path relatif ke sana.
+        assert!(r.output.contains("lib.rs"), "output: {}", r.output);
+        assert!(!r.output.contains("target/"));
+    }
+
+    #[test]
+    fn test_glob_rejects_bad_pattern() {
+        let r = glob_tool(serde_json::json!({"pattern": "["}));
+        assert!(r.is_err());
     }
 
     #[test]

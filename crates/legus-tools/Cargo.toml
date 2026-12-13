@@ -8,3 +8,4 @@ serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 anyhow = { workspace = true }
 regex = "1"
+glob = { workspace = true }
