@@ -151,6 +151,7 @@ fn render(
                 "user" => Style::default().fg(Color::Cyan),
                 "assistant" => Style::default().fg(Color::Green),
                 "tool" => Style::default().fg(Color::Yellow),
+                "info" => Style::default().fg(Color::Gray).add_modifier(Modifier::DIM),
                 _ => Style::default(),
             };
             text_lines.push(Line::from(Span::styled(
@@ -250,7 +251,7 @@ fn render(
 
         // Shortcuts
         let shortcuts = Paragraph::new(vec![Line::from(vec![
-            Span::raw("/commands  "),
+            Span::raw("/help  "),
             Span::styled(
                 "PgUp/PgDn scroll",
                 Style::default().fg(Color::Gray).add_modifier(Modifier::DIM),
@@ -372,6 +373,51 @@ pub async fn run(provider_name: Option<&str>, session_id: Option<&str>) -> Resul
                             }
                             KeyCode::Enter => {
                                 let prompt = app.input.trim().to_string();
+
+                                // Slash command ditangani lokal, tidak dikirim ke model.
+                                if prompt.starts_with('/') {
+                                    app.input.clear();
+                                    app.cursor_pos = 0;
+                                    match prompt.split_whitespace().next().unwrap_or("") {
+                                        "/help" => app.push_message(
+                                            "info",
+                                            "Perintah: /help /clear /model <nama> /quit",
+                                        ),
+                                        "/clear" => {
+                                            app.messages.clear();
+                                            let _ = session_store.clear_messages(&app.session_id);
+                                            app.push_message("info", "Riwayat dibersihkan.");
+                                        }
+                                        "/model" => {
+                                            let name =
+                                                prompt.split_whitespace().nth(1).unwrap_or("");
+                                            if name.is_empty() {
+                                                app.push_message(
+                                                    "info",
+                                                    &format!("Provider aktif: {}", app.provider_name),
+                                                );
+                                            } else if registry.get(name).is_some() {
+                                                app.provider_name = name.to_string();
+                                                app.push_message(
+                                                    "info",
+                                                    &format!("Provider diganti ke {name}"),
+                                                );
+                                            } else {
+                                                app.push_message(
+                                                    "info",
+                                                    &format!("Provider '{name}' tidak dikenal"),
+                                                );
+                                            }
+                                        }
+                                        "/quit" | "/exit" => break,
+                                        other => app.push_message(
+                                            "info",
+                                            &format!("Perintah tidak dikenal: {other}. Coba /help"),
+                                        ),
+                                    }
+                                    continue;
+                                }
+
                                 if !prompt.is_empty() && !app.agent_running {
                                     app.push_message("user", &prompt);
                                     // Simpan pesan user sekarang; hasil agent nanti

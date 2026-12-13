@@ -5,13 +5,17 @@ CLI agent coding berbahasa Rust. Satu agent loop, banyak provider LLM.
 ## Fitur
 
 - Agent loop: prompt, LLM, tool, ulangi sampai jawaban final
-- Tool bawaan: `read`, `write`, `edit`, `ls`, `grep` (rekursif), `git`, `bash`
+- Tool bawaan: `read`, `write`, `edit`, `ls`, `grep` (rekursif), `glob`, `git`, `bash`
 - `edit` toleran indentasi: tidak perlu menyalin spasi dengan tepat
 - `git` dibatasi pada status/diff/log/show/add/commit/branch/rev-parse
 - `bash` butuh izin: `--allow-shell` di CLI, atau tekan `y` di TUI
 - Path tool dibatasi ke direktori kerja; path absolut dan `..` ditolak
 - Retry otomatis 3x untuk rate limit dan error sementara provider
 - `AGENTS.md` di direktori kerja dibaca sebagai aturan proyek
+- Preview diff setelah tulis/edit, dan `legus undo` untuk membatalkan
+- `@file` menyisipkan isi berkas langsung ke prompt
+- Hitung token (dan biaya bila `price_in`/`price_out` diisi)
+- `legus sessions` mengelola riwayat; `--continue` melanjutkan sesi terakhir
 - Riwayat percakapan disimpan di SQLite (`legus.db`)
 - TUI interaktif dengan streaming teks
 - Provider: OpenAI-compatible (OpenAI, Groq, OpenRouter, Ollama, NVIDIA, dll.) dan Anthropic
@@ -62,6 +66,15 @@ legus run -p groq --allow-shell "jalankan cargo test"
 # lanjutkan sesi yang sama
 legus run -p groq --session s1 "Terima kasih"
 
+# lanjutkan sesi terakhir tanpa menyebut ID
+legus run -p groq --continue "lanjutkan pekerjaan tadi"
+
+# sisipkan isi berkas langsung ke prompt
+legus run -p groq "Ringkas @README.md"
+
+# batalkan perubahan berkas terakhir
+legus undo
+
 # TUI interaktif
 legus tui -p groq
 #   ketik prompt, Enter untuk kirim
@@ -69,6 +82,7 @@ legus tui -p groq
 #   Home       ke pesan paling awal
 #   End        kembali ke pesan terbaru
 #   Esc        keluar
+#   /help      daftar perintah (/clear, /model <nama>, /quit)
 
 # kelola sesi
 legus sessions

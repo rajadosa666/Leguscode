@@ -115,6 +115,15 @@ impl SessionStore {
         Ok(messages)
     }
 
+    /// Hapus semua pesan dalam sesi (sesi tetap ada).
+    pub fn clear_messages(&mut self, session_id: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM messages WHERE session_id = ?1",
+            params![session_id],
+        )?;
+        Ok(())
+    }
+
     /// Daftar semua sesi, terbaru lebih dulu.
     pub fn list_sessions(&self) -> Result<Vec<(String, String)>> {
         let mut stmt = self
@@ -164,6 +173,18 @@ mod tests {
         let mut store = SessionStore::open(&path).unwrap();
         store.ensure_session("sesi-1").unwrap();
         assert!(store.get_messages("sesi-1").unwrap().is_empty());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_clear_messages_keeps_session() {
+        let path = temp_db_path();
+        let mut store = SessionStore::open(&path).unwrap();
+        store.ensure_session("s").unwrap();
+        store.add_message("s", "user", "hai").unwrap();
+        store.clear_messages("s").unwrap();
+        assert!(store.get_messages("s").unwrap().is_empty());
+        assert_eq!(store.list_sessions().unwrap().len(), 1);
         let _ = std::fs::remove_file(&path);
     }
 

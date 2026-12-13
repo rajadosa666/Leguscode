@@ -34,6 +34,28 @@ pub enum UiEvent {
     },
 }
 
+/// Ganti sebutan `@path` dengan isi berkas agar model tidak perlu membacanya
+/// lewat tool. Path absolut dan `..` diabaikan.
+fn expand_mentions(prompt: &str) -> String {
+    let mut extra = String::new();
+    for word in prompt.split_whitespace() {
+        let Some(rel) = word.strip_prefix('@') else { continue };
+        let rel = rel.trim_end_matches(['.', ',', ';', ':', ')']);
+        if rel.is_empty() || rel.starts_with('/') || rel.contains("..") {
+            continue;
+        }
+        if let Ok(content) = std::fs::read_to_string(rel) {
+            let limited: String = content.chars().take(4000).collect();
+            extra.push_str(&format!("\n\n--- isi {rel} ---\n{limited}"));
+        }
+    }
+    if extra.is_empty() {
+        prompt.to_string()
+    } else {
+        format!("{prompt}{extra}")
+    }
+}
+
 /// Susun system prompt: instruksi dasar ditambah aturan proyek dari AGENTS.md.
 fn system_prompt() -> String {
     let mut prompt = SYSTEM_PROMPT.to_string();
@@ -78,7 +100,7 @@ pub async fn run_agent(
     if !all_messages.iter().any(|m| m.role == "system") {
         all_messages.insert(0, Message::system(&system_prompt()));
     }
-    all_messages.push(Message::user(prompt));
+    all_messages.push(Message::user(&expand_mentions(prompt)));
 
     let tools: Vec<Tool> = tool_registry
         .list()
@@ -378,6 +400,22 @@ mod tests {
                 usage: None,
             })
         }
+    }
+
+    #[test]
+    fn test_expand_mentions_inlines_file() {
+        let path = "mention_test.txt";
+        std::fs::write(path, "ISI-RAHASIA").unwrap();
+        let out = expand_mentions(&format!("ringkas @{path}"));
+        let _ = std::fs::remove_file(path);
+        assert!(out.contains("ISI-RAHASIA"));
+        assert!(out.contains("isi mention_test.txt"));
+    }
+
+    #[test]
+    fn test_expand_mentions_ignores_missing_and_unsafe() {
+        let out = expand_mentions("lihat @/etc/passwd dan @../secret dan @tidak_ada.txt");
+        assert!(!out.contains("--- isi"));
     }
 
     #[tokio::test]
