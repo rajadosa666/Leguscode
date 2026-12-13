@@ -41,7 +41,9 @@ fn expand_mentions(prompt: &str) -> String {
     for word in prompt.split_whitespace() {
         let Some(rel) = word.strip_prefix('@') else { continue };
         let rel = rel.trim_end_matches(['.', ',', ';', ':', ')']);
-        if rel.is_empty() || rel.starts_with('/') || rel.contains("..") {
+        // Tolak path absolut (termasuk C:\ di Windows) dan traversal.
+        let path = std::path::Path::new(rel);
+        if rel.is_empty() || path.is_absolute() || path.components().any(|c| c.as_os_str() == "..") {
             continue;
         }
         if let Ok(content) = std::fs::read_to_string(rel) {
@@ -416,6 +418,14 @@ mod tests {
     fn test_expand_mentions_ignores_missing_and_unsafe() {
         let out = expand_mentions("lihat @/etc/passwd dan @../secret dan @tidak_ada.txt");
         assert!(!out.contains("--- isi"));
+    }
+
+    #[test]
+    fn test_expand_mentions_rejects_absolute_paths() {
+        for bad in ["@/etc/passwd", "@C:\\Windows\\win.ini", "@..\\rahasia.txt"] {
+            let out = expand_mentions(bad);
+            assert!(!out.contains("--- isi"), "harus ditolak: {bad}");
+        }
     }
 
     #[tokio::test]

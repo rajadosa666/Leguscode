@@ -270,19 +270,21 @@ fn replace_fuzzy(content: &str, old: &str, new: &str) -> Option<String> {
             line_no += 1;
         }
 
-        // Bangun hasil: baris sebelum start, teks baru, baris setelah end.
+        // Pertahankan gaya akhir baris berkas asli (CRLF di Windows).
+        let nl = if content.contains("\r\n") { "\r\n" } else { "\n" };
+
         let mut out = String::new();
         for l in &content_lines[..start] {
             out.push_str(l);
-            out.push('\n');
+            out.push_str(nl);
         }
         out.push_str(new);
         if !new.ends_with('\n') {
-            out.push('\n');
+            out.push_str(nl);
         }
         for l in &content_lines[line_no..] {
             out.push_str(l);
-            out.push('\n');
+            out.push_str(nl);
         }
         if !content.ends_with('\n') && out.ends_with('\n') {
             out.pop();
@@ -467,7 +469,8 @@ fn git_tool(args: Value) -> Result<ToolResult> {
 }
 
 /// Pola perintah yang selalu ditolak, bahkan setelah user mengizinkan shell.
-const BASH_BLOCKED: [&str; 7] = [
+const BASH_BLOCKED: [&str; 11] = [
+    // Unix
     "rm -rf /",
     "mkfs",
     "dd if=",
@@ -475,6 +478,11 @@ const BASH_BLOCKED: [&str; 7] = [
     "shutdown",
     "reboot",
     "> /dev/sd",
+    // Windows
+    "format c:",
+    "del /f /s /q c:",
+    "rd /s /q c:",
+    "rmdir /s /q c:",
 ];
 
 /// Jalankan perintah shell. Pemeriksaan izin dilakukan di runtime sebelum
@@ -520,6 +528,14 @@ fn run_bash(args: Value) -> Result<ToolResult> {
     })
 }
 
+/// Direktori yang dilewati saat glob maupun grep.
+/// Dibandingkan setelah pemisah path diseragamkan, agar berlaku di Windows juga.
+fn is_skipped_path(path: &str) -> bool {
+    const SKIP: [&str; 5] = ["/.git/", "/target/", "/node_modules/", "/.harness/", "/dist/"];
+    let normalized = format!("/{}", path.replace('\\', "/"));
+    SKIP.iter().any(|k| normalized.contains(k))
+}
+
 /// Cari berkas berdasarkan pola glob, misal `**/*.rs`.
 fn glob_tool(args: Value) -> Result<ToolResult> {
     let pattern = args
@@ -527,7 +543,6 @@ fn glob_tool(args: Value) -> Result<ToolResult> {
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow::anyhow!("'pattern' diperlukan untuk tool glob"))?;
 
-    const SKIP: [&str; 5] = [".git/", "target/", "node_modules/", ".harness/", "dist/"];
     const MAX: usize = 200;
 
     let mut out: Vec<String> = Vec::new();
@@ -536,7 +551,7 @@ fn glob_tool(args: Value) -> Result<ToolResult> {
 
     for entry in entries.flatten() {
         let s = entry.to_string_lossy().to_string();
-        if entry.is_dir() || SKIP.iter().any(|k| s.contains(k)) {
+        if entry.is_dir() || is_skipped_path(&s) {
             continue;
         }
         out.push(s);
@@ -713,6 +728,14 @@ mod tests {
     }
 
     #[test]
+    fn test_replace_fuzzy_preserves_crlf() {
+        let content = "a\r\nb\r\nc\r\n";
+        let out = replace_fuzzy(content, "b", "B").unwrap();
+        assert!(out.contains("\r\n"), "CRLF harus dipertahankan");
+        assert!(out.contains("B"));
+    }
+
+    #[test]
     fn test_replace_fuzzy_returns_none_when_absent() {
         assert!(replace_fuzzy("abc\n", "zzz", "yyy").is_none());
     }
@@ -766,6 +789,14 @@ mod tests {
         // Test berjalan di direktori crate, jadi path relatif ke sana.
         assert!(r.output.contains("lib.rs"), "output: {}", r.output);
         assert!(!r.output.contains("target/"));
+    }
+
+    #[test]
+    fn test_is_skipped_handles_both_separators() {
+        assert!(is_skipped_path("target/debug/app"));
+        assert!(is_skipped_path("target\\debug\\app"));
+        assert!(is_skipped_path("crates/.git/config"));
+        assert!(!is_skipped_path("crates/legus-cli/src/main.rs"));
     }
 
     #[test]
