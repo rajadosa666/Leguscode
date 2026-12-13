@@ -1,14 +1,14 @@
 # Pemakaian
 
 ```powershell
-npm install -g @wahanggaaa/legus
+npm install -g leguscode
 legus --help
 ```
 
 Tanpa install global:
 
 ```powershell
-npx @wahanggaaa/legus --help
+npx leguscode --help
 ```
 
 # Konfigurasi
@@ -41,5 +41,5 @@ legus tui
 Saat ini paket binary hanya tersedia untuk **Windows x64**. Platform lain
 memakai jalur `cargo install`.
 
-Binary asli ada di paket `@wahanggaaa/legus-<platform>-<arch>` yang dipasang otomatis
+Binary asli ada di paket `leguscode-<platform>-<arch>` yang dipasang otomatis
 sebagai optional dependency sesuai platform kamu.

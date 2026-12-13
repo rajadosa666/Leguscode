@@ -7,7 +7,7 @@
 const { spawnSync } = require("node:child_process");
 
 const exe = process.platform === "win32" ? "legus.exe" : "legus";
-const pkg = `@wahanggaaa/legus-${process.platform}-${process.arch}`;
+const pkg = `leguscode-${process.platform}-${process.arch}`;
 
 function findBinary() {
   if (process.env.LEGUS_BINARY) return process.env.LEGUS_BINARY;

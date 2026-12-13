@@ -25,14 +25,14 @@ CLI agent coding berbahasa Rust. Satu agent loop, banyak provider LLM.
 ### Windows (npm)
 
 ```powershell
-npm install -g @wahanggaaa/legus
+npm install -g leguscode
 legus --help
 ```
 
-Tanpa install global: `npx @wahanggaaa/legus --help`.
+Tanpa install global: `npx leguscode --help`.
 
 Butuh Node.js 18 atau lebih baru. Binary untuk Windows x64 dipasang otomatis
-dari paket `@wahanggaaa/legus-win32-x64`.
+dari paket `leguscode-win32-x64`.
 
 ### Dari sumber (semua platform)
 

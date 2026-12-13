@@ -1,5 +1,5 @@
 {
-  "name": "@wahanggaaa/legus",
+  "name": "leguscode",
   "version": "0.1.0",
   "description": "CLI coding agent in Rust: agent loop, tools, sessions, TUI, multi-provider LLM",
   "license": "MIT",
@@ -14,7 +14,7 @@
     "node": ">=18"
   },
   "optionalDependencies": {
-    "@wahanggaaa/legus-win32-x64": "0.1.0"
+    "leguscode-win32-x64": "0.1.0"
   },
   "keywords": [
     "cli",
