@@ -799,10 +799,8 @@ dependencies = [
  "anyhow",
  "legus-config",
  "legus-provider",
- "legus-session",
  "legus-tools",
  "serde",
- "serde_json",
  "tokio",
 ]
 

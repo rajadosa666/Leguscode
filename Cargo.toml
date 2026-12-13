@@ -22,6 +22,5 @@ clap = { version = "4", features = ["derive"] }
 uuid = { version = "1", features = ["v4"] }
 rusqlite = { version = "0.33", features = ["bundled"] }
 async-trait = "0.1"
-regex = "1"
 ratatui = "0.26"
 crossterm = "0.27"

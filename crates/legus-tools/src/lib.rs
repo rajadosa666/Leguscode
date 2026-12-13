@@ -1,7 +1,8 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
+use std::path::{Component, PathBuf};
 
 /// Hasil eksekusi sebuah tool.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -20,6 +21,26 @@ pub struct ToolDef {
 
 /// Fungsi eksekusi tool.
 type ToolFn = Box<dyn Fn(Value) -> Result<ToolResult> + Send + Sync>;
+
+/// Validasi path: hanya izinkan path relatif di dalam working directory.
+/// Tolak absolute path dan path yang mengandung `..`.
+fn validate_path(path: &str) -> Result<PathBuf> {
+    let p = PathBuf::from(path);
+
+    // Tolak absolute path
+    if p.is_absolute() {
+        return Err(anyhow::anyhow!("Path absolut tidak diizinkan: {path}"));
+    }
+
+    // Tolak komponen `..` (traversal di luar working directory)
+    for component in p.components() {
+        if matches!(component, Component::ParentDir) {
+            return Err(anyhow::anyhow!("Path tidak boleh mengandung '..': {path}"));
+        }
+    }
+
+    Ok(p)
+}
 
 /// Registry yang menyimpan dan mengeksekusi built-in tools.
 pub struct ToolRegistry {
@@ -70,8 +91,9 @@ fn read_file(args: Value) -> Result<ToolResult> {
         .get("path")
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow::anyhow!("'path' diperlukan untuk tool read"))?;
-    let content = std::fs::read_to_string(path)
-        .map_err(|e| anyhow::anyhow!("Gagal membaca {path}: {e}"))?;
+    let p = validate_path(path)?;
+    let content = std::fs::read_to_string(&p)
+        .with_context(|| format!("Gagal membaca {}", p.display()))?;
     Ok(ToolResult {
         success: true,
         output: content,
@@ -87,13 +109,15 @@ fn write_file(args: Value) -> Result<ToolResult> {
         .get("content")
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow::anyhow!("'content' diperlukan untuk tool write"))?;
-    if let Some(parent) = std::path::Path::new(path).parent() {
-        std::fs::create_dir_all(parent).map_err(|e| anyhow::anyhow!("Gagal membuat direktori: {e}"))?;
+    let p = validate_path(path)?;
+    if let Some(parent) = p.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("Gagal membuat direktori {}", parent.display()))?;
     }
-    std::fs::write(path, content).map_err(|e| anyhow::anyhow!("Gagal menulis {path}: {e}"))?;
+    std::fs::write(&p, content).with_context(|| format!("Gagal menulis {}", p.display()))?;
     Ok(ToolResult {
         success: true,
-        output: format!("Berhasil menulis {} byte ke {}", content.len(), path),
+        output: format!("Berhasil menulis {} byte ke {}", content.len(), p.display()),
     })
 }
 
@@ -110,20 +134,21 @@ fn edit_file(args: Value) -> Result<ToolResult> {
         .get("new_string")
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow::anyhow!("'new_string' diperlukan untuk tool edit"))?;
+    let p = validate_path(path)?;
 
-    let mut content = std::fs::read_to_string(path)
-        .map_err(|e| anyhow::anyhow!("Gagal membaca {path}: {e}"))?;
+    let mut content = std::fs::read_to_string(&p)
+        .with_context(|| format!("Gagal membaca {}", p.display()))?;
 
     if !content.contains(old_str) {
-        return Err(anyhow::anyhow!("Tidak dapat menemukan teks lama dalam {path}"));
+        return Err(anyhow::anyhow!("Tidak dapat menemukan teks lama dalam {}", p.display()));
     }
 
     content = content.replace(old_str, new_str);
-    std::fs::write(path, &content).map_err(|e| anyhow::anyhow!("Gagal menulis {path}: {e}"))?;
+    std::fs::write(&p, &content).with_context(|| format!("Gagal menulis {}", p.display()))?;
 
     Ok(ToolResult {
         success: true,
-        output: format!("Berhasil mengedit {}", path),
+        output: format!("Berhasil mengedit {}", p.display()),
     })
 }
 
@@ -132,8 +157,9 @@ fn list_dir(args: Value) -> Result<ToolResult> {
         .get("path")
         .and_then(|v| v.as_str())
         .unwrap_or(".");
-    let mut entries: Vec<String> = std::fs::read_dir(path)
-        .map_err(|e| anyhow::anyhow!("Gagal membaca direktori {path}: {e}"))?
+    let p = validate_path(path)?;
+    let mut entries: Vec<String> = std::fs::read_dir(&p)
+        .with_context(|| format!("Gagal membaca direktori {}", p.display()))?
         .filter_map(|e| e.ok())
         .map(|e| e.file_name().to_string_lossy().to_string())
         .collect();
@@ -150,11 +176,14 @@ fn grep_files(args: Value) -> Result<ToolResult> {
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow::anyhow!("'pattern' diperlukan untuk tool grep"))?;
     let path = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
+    let p = validate_path(path)?;
 
     let re = regex::Regex::new(pattern).map_err(|e| anyhow::anyhow!("Regex tidak valid: {e}"))?;
     let mut results: Vec<String> = Vec::new();
 
-    for entry in std::fs::read_dir(path).map_err(|e| anyhow::anyhow!("Gagal membaca {path}: {e}"))? {
+    for entry in std::fs::read_dir(&p)
+        .with_context(|| format!("Gagal membaca direktori {}", p.display()))?
+    {
         let entry = entry.map_err(|e| anyhow::anyhow!("Gagal membaca entri: {e}"))?;
         let path = entry.path();
         if path.is_file() {
@@ -174,50 +203,6 @@ fn grep_files(args: Value) -> Result<ToolResult> {
             "Tidak ada kecocokan.".to_string()
         } else {
             results.join("\n")
-        },
-    })
-}
-
-fn run_bash(args: Value) -> Result<ToolResult> {
-    let command = args
-        .get("command")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| anyhow::anyhow!("'command' diperlukan untuk tool bash"))?;
-
-    let output = if cfg!(target_os = "windows") {
-        std::process::Command::new("cmd")
-            .arg("/C")
-            .arg(command)
-            .output()
-            .map_err(|e| anyhow::anyhow!("Gagal menjalankan perintah: {e}"))?
-    } else {
-        std::process::Command::new("sh")
-            .arg("-c")
-            .arg(command)
-            .output()
-            .map_err(|e| anyhow::anyhow!("Gagal menjalankan perintah: {e}"))?
-    };
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-
-    let mut result = String::new();
-    if !stdout.is_empty() {
-        result.push_str(&stdout);
-    }
-    if !stderr.is_empty() {
-        if !result.is_empty() {
-            result.push_str("\n--- STDERR ---\n");
-        }
-        result.push_str(&stderr);
-    }
-
-    Ok(ToolResult {
-        success: output.status.success(),
-        output: if result.is_empty() {
-            "(tidak ada output)".to_string()
-        } else {
-            result
         },
     })
 }
@@ -303,20 +288,41 @@ pub fn default_tools() -> ToolRegistry {
         Box::new(grep_files),
     );
 
-    registry.register(
-        ToolDef {
-            name: "bash".to_string(),
-            description: "Jalankan perintah shell (butuh konfirmasi pengguna)".to_string(),
-            parameters: serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "command": { "type": "string", "description": "Perintah shell yang dijalankan" }
-                },
-                "required": ["command"]
-            }),
-        },
-        Box::new(run_bash),
-    );
-
     registry
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_validate_path_rejects_absolute() {
+        let result = validate_path("/etc/passwd");
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_validate_path_rejects_parent_dir() {
+        let result = validate_path("../etc/passwd");
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_validate_path_rejects_nested_parent_dir() {
+        let result = validate_path("foo/../../etc/passwd");
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_validate_path_allows_relative() {
+        let result = validate_path("foo/bar.txt");
+        assert!(result.is_ok());
+        assert_eq!(result.unwrap(), PathBuf::from("foo/bar.txt"));
+    }
+
+    #[test]
+    fn test_validate_path_allows_current_dir() {
+        let result = validate_path(".");
+        assert!(result.is_ok());
+    }
 }

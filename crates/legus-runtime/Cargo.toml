@@ -6,9 +6,7 @@ edition = "2024"
 [dependencies]
 legus-provider = { path = "../legus-provider" }
 legus-tools = { path = "../legus-tools" }
-legus-session = { path = "../legus-session" }
 legus-config = { path = "../legus-config" }
 anyhow = { workspace = true }
 tokio = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
-serde_json = { workspace = true }

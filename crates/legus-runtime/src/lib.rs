@@ -1,11 +1,15 @@
 use anyhow::{Context, Result};
 use legus_config::AppConfig;
-use legus_provider::{Message, Provider, ProviderRegistry, Tool};
+use legus_provider::{Message, ProviderRegistry, Tool};
 use legus_tools::ToolRegistry;
 use tokio::sync::mpsc;
 
 /// Batas maksimum iterasi agent loop untuk mencegah loop tak terbatas.
 const MAX_ITERATIONS: usize = 10;
+
+/// Jumlah maksimum pesan yang dipertahankan dalam riwayat percakapan.
+/// Pesan lebih lama akan dipotong untuk mencegah overflow context window.
+const MAX_MESSAGES: usize = 20;
 
 /// Event yang dikirim ke TUI selama agent berjalan.
 pub enum UiEvent {
@@ -13,8 +17,8 @@ pub enum UiEvent {
     AssistantText(String),
     /// Perbarui status bar (misal: "thinking...", "ready").
     Status(String),
-    /// Agent selesai.
-    Done,
+    /// Pesan baru dari agent (dikirim saat selesai).
+    Messages(Vec<Message>),
 }
 
 /// Eksekusi agent loop dengan streaming events via channel.
@@ -46,6 +50,29 @@ pub async fn run_agent(
             let _ = tx.send(UiEvent::Status("thinking...".to_string()));
         }
 
+        // Potong riwayat pesan agar tidak melebihi batas context window
+        if all_messages.len() > MAX_MESSAGES {
+            // Simpan pesan sistem di awal, ambil pesan terbaru dari sisa
+            let system_messages: Vec<Message> = all_messages
+                .iter()
+                .filter(|m| m.role == "system")
+                .cloned()
+                .collect();
+            let other_messages: Vec<Message> = all_messages
+                .iter()
+                .filter(|m| m.role != "system")
+                .cloned()
+                .collect();
+            let keep = MAX_MESSAGES.saturating_sub(system_messages.len());
+            let trimmed: Vec<Message> = other_messages
+                .into_iter()
+                .rev()
+                .take(keep)
+                .rev()
+                .collect();
+            all_messages = system_messages.into_iter().chain(trimmed).collect();
+        }
+
         let completion = provider.chat_complete(&all_messages, &tools).await?;
 
         // Jika ada teks tanpa tool call, selesaikan dengan streaming
@@ -63,7 +90,7 @@ pub async fn run_agent(
                         sent = end;
                         tokio::time::sleep(tokio::time::Duration::from_millis(15)).await;
                     }
-                    let _ = tx.send(UiEvent::Done);
+                    let _ = tx.send(UiEvent::Messages(all_messages.clone()));
                 }
                 return Ok((text.clone(), all_messages));
             }
@@ -87,7 +114,6 @@ pub async fn run_agent(
                     Err(e) => format!("Error: {e}"),
                 };
 
-                let tool_msg = format!("[{}] {}", tool_call.id, result_str);
                 all_messages.push(Message::tool(&tool_call.id, &result_str));
 
                 if let Some(ref tx) = tx {

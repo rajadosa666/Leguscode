@@ -3,9 +3,17 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+/// Tipe provider LLM yang didukung.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub enum ProviderType {
+    /// Provider kompatibel OpenAI API (OpenAI, OpenRouter, Ollama, dll.)
+    OpenAICompatible,
+}
+
 /// Konfigurasi provider LLM tunggal.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderConfig {
+    pub r#type: ProviderType,
     pub base_url: Option<String>,
     pub api_key: Option<String>,
     pub model: String,

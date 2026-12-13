@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::time::Duration;
 
-use legus_config::ProviderConfig;
+use legus_config::{ProviderConfig, ProviderType};
 
 /// Pesan dalam percakapan LLM.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -96,7 +96,7 @@ impl OpenAICompatibleProvider {
             .clone();
         let model = config.model.clone();
         let client = Client::builder()
-            .timeout(Duration::from_secs(300))
+            .timeout(Duration::from_secs(60))
             .build()
             .context("Gagal membangun HTTP client")?;
 
@@ -117,7 +117,10 @@ impl OpenAICompatibleProvider {
             req = req.bearer_auth(key);
         }
 
-        let resp = req.send().await.context("Gagal mengirim permintaan ke provider")?;
+        let resp = tokio::time::timeout(Duration::from_secs(60), req.send())
+            .await
+            .context("Waktu habis saat mengirim permintaan ke provider")?
+            .context("Gagal mengirim permintaan ke provider")?;
         let status = resp.status();
         let text = resp.text().await.context("Gagal membaca respons provider")?;
 
@@ -142,10 +145,10 @@ impl Provider for OpenAICompatibleProvider {
 
     async fn chat_complete(
         &self,
-        messages: &[Message],
-        tools: &[Tool],
+        _messages: &[Message],
+        _tools: &[Tool],
     ) -> Result<Completion> {
-        let mut msgs: Vec<Value> = messages
+        let msgs: Vec<Value> = _messages
             .iter()
             .map(|m| {
                 serde_json::json!({
@@ -155,7 +158,7 @@ impl Provider for OpenAICompatibleProvider {
             })
             .collect();
 
-        let mut body = serde_json::json!({
+        let body = serde_json::json!({
             "model": self.model,
             "messages": msgs,
             "temperature": 0.7,
@@ -207,8 +210,13 @@ impl ProviderRegistry {
         let mut providers: Vec<Box<dyn Provider>> = Vec::new();
 
         for (name, cfg) in &config.providers {
-            let provider: Box<dyn Provider> = Box::new(OpenAICompatibleProvider::new(cfg, name)?);
-            providers.push(provider);
+            match cfg.r#type {
+                ProviderType::OpenAICompatible => {
+                    let provider: Box<dyn Provider> =
+                        Box::new(OpenAICompatibleProvider::new(cfg, name)?);
+                    providers.push(provider);
+                }
+            }
         }
 
         Ok(Self {

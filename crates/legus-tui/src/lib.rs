@@ -11,7 +11,6 @@ use legus_provider::Message;
 use legus_provider::ProviderRegistry;
 use legus_runtime::{default_tool_registry, run_agent, UiEvent};
 use legus_session::SessionStore;
-use legus_tools::ToolRegistry;
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::style::{Color, Modifier, Style};
@@ -81,11 +80,6 @@ impl App {
         if self.cursor_pos < self.input.len() {
             self.cursor_pos += 1;
         }
-    }
-
-    fn clear_input(&mut self) {
-        self.input.clear();
-        self.cursor_pos = 0;
     }
 }
 
@@ -283,6 +277,11 @@ pub async fn run(provider_name: Option<&str>, session_id: Option<&str>) -> Resul
                         }
 
                         match key.code {
+                            KeyCode::Char('c')
+                                if key.modifiers.contains(KeyModifiers::CONTROL) =>
+                            {
+                                break;
+                            }
                             KeyCode::Char(c) => {
                                 app.input_char(c);
                             }
@@ -320,9 +319,10 @@ pub async fn run(provider_name: Option<&str>, session_id: Option<&str>) -> Resul
                                         })
                                         .collect();
 
+                                    let existing_count = current_messages.len();
                                     let tx_done = tx_clone.clone();
                                     tokio::spawn(async move {
-                                        let Ok((final_text, all_messages)) = run_agent(
+                                        match run_agent(
                                             &prompt_clone,
                                             Some(&provider_name_clone),
                                             &*registry_clone,
@@ -331,31 +331,24 @@ pub async fn run(provider_name: Option<&str>, session_id: Option<&str>) -> Resul
                                             &*tool_registry_clone,
                                             Some(tx_clone),
                                         )
-                                        .await else {
-                                            let _ = tx_done.send(UiEvent::Done);
-                                            return;
-                                        };
-
-                                        // Kirim semua pesan baru sebagai event akhir
-                                        let new_messages: Vec<Message> = all_messages
-                                            .into_iter()
-                                            .skip_while(|m| m.role != "user")
-                                            .skip(1) // lewati user prompt yang sudah ada
-                                            .collect();
-
-                                        let _ = tx_done.send(UiEvent::Done);
-                                        let _ = tx_done.send(UiEvent::AssistantText(format!(
-                                            "__LEGUS_INTERNAL_MESSAGES__:{:?}",
-                                            serde_json::to_string(&new_messages).unwrap()
-                                        )));
-                                        let _ = final_text;
+                                        .await
+                                        {
+                                            Ok((_, all_messages)) => {
+                                                let _ = tx_done.send(UiEvent::Messages(
+                                                    all_messages
+                                                        .into_iter()
+                                                        .skip(existing_count)
+                                                        .collect(),
+                                                ));
+                                            }
+                                            Err(_) => {
+                                                let _ = tx_done.send(UiEvent::Status(
+                                                    "error".to_string(),
+                                                ));
+                                            }
+                                        }
                                     });
                                 }
-                            }
-                            KeyCode::Esc | KeyCode::Char('c')
-                                if key.modifiers.contains(KeyModifiers::CONTROL) =>
-                            {
-                                break;
                             }
                             KeyCode::Esc => break,
                             _ => {}
@@ -367,44 +360,23 @@ pub async fn run(provider_name: Option<&str>, session_id: Option<&str>) -> Resul
                 while let Ok(event) = rx.try_recv() {
                     match event {
                         UiEvent::AssistantText(text) => {
-                            if text.starts_with("__LEGUS_INTERNAL_MESSAGES__:") {
-                                // Event akhir: simpan pesan baru ke sesi dan tampilan
-                                let json = text.trim_start_matches("__LEGUS_INTERNAL_MESSAGES__:");
-                                if let Ok(new_messages) = serde_json::from_str::<Vec<Message>>(json)
-                                {
-                                    for m in &new_messages {
-                                        let _ = session_store.add_message(
-                                            &app.session_id,
-                                            &m.role,
-                                            &m.content,
-                                        );
-                                        app.push_message(&m.role, &m.content);
-                                    }
-                                }
-                                app.agent_running = false;
-                                app.status = "ready".to_string();
-                                app.assistant_partial.clear();
-                            } else {
-                                app.append_assistant_partial(&text);
-                            }
+                            app.append_assistant_partial(&text);
                         }
                         UiEvent::Status(s) => {
                             app.status = s;
                         }
-                        UiEvent::Done => {
-                            // Finalisasi: teks partial sudah dikumpulkan, jadi sebagai pesan asisten
-                            let partial = app.assistant_partial.clone();
-                            if !partial.is_empty() {
-                                app.push_message("assistant", &partial);
+                        UiEvent::Messages(msgs) => {
+                            for m in &msgs {
                                 let _ = session_store.add_message(
                                     &app.session_id,
-                                    "assistant",
-                                    &partial,
+                                    &m.role,
+                                    &m.content,
                                 );
-                                app.assistant_partial.clear();
+                                app.push_message(&m.role, &m.content);
                             }
                             app.agent_running = false;
                             app.status = "ready".to_string();
+                            app.assistant_partial.clear();
                         }
                     }
                 }
