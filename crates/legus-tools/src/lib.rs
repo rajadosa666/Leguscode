@@ -100,6 +100,110 @@ fn read_file(args: Value) -> Result<ToolResult> {
     })
 }
 
+/// Berkas catatan cadangan untuk undo.
+const BACKUP_LOG: &str = ".legus/backups.jsonl";
+
+/// Selisih ringkas antara isi lama dan baru: baris dihapus lalu baris ditambah,
+/// hanya pada bagian tengah yang berbeda.
+fn simple_diff(old: &str, new: &str, max_lines: usize) -> String {
+    if old == new {
+        return String::new();
+    }
+    let a: Vec<&str> = old.lines().collect();
+    let b: Vec<&str> = new.lines().collect();
+
+    let mut prefix = 0;
+    while prefix < a.len() && prefix < b.len() && a[prefix] == b[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0;
+    while suffix < a.len().saturating_sub(prefix)
+        && suffix < b.len().saturating_sub(prefix)
+        && a[a.len() - 1 - suffix] == b[b.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+
+    let removed = &a[prefix..a.len() - suffix];
+    let added = &b[prefix..b.len() - suffix];
+
+    let mut out: Vec<String> = Vec::new();
+    for l in removed.iter().take(max_lines) {
+        out.push(format!("- {l}"));
+    }
+    for l in added.iter().take(max_lines) {
+        out.push(format!("+ {l}"));
+    }
+    let hidden = removed.len().saturating_sub(max_lines) + added.len().saturating_sub(max_lines);
+    if hidden > 0 {
+        out.push(format!("… {hidden} baris lain"));
+    }
+    out.join("\n")
+}
+
+/// Simpan isi berkas sebelum diubah agar bisa dibatalkan dengan `legus undo`.
+fn record_backup(path: &std::path::Path, previous: Option<&str>) -> Result<()> {
+    record_backup_at(path, previous, BACKUP_LOG)
+}
+
+/// Versi record_backup dengan jalur log eksplisit (dipakai pengujian).
+fn record_backup_at(path: &std::path::Path, previous: Option<&str>, log: &str) -> Result<()> {
+    if let Some(dir) = std::path::Path::new(log).parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let entry = serde_json::json!({
+        "path": path.to_string_lossy(),
+        "previous": previous,
+    });
+    let mut line = serde_json::to_string(&entry)?;
+    line.push('\n');
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log)?;
+    f.write_all(line.as_bytes())?;
+    Ok(())
+}
+
+/// Batalkan perubahan berkas terakhir. Mengembalikan deskripsi aksi.
+pub fn undo_last() -> Result<String> {
+    undo_last_at(BACKUP_LOG)
+}
+
+/// Versi undo_last dengan jalur log eksplisit (dipakai pengujian).
+fn undo_last_at(log: &str) -> Result<String> {
+    let content = std::fs::read_to_string(log)
+        .map_err(|_| anyhow::anyhow!("Tidak ada perubahan untuk dibatalkan"))?;
+    let mut lines: Vec<&str> = content.lines().filter(|l| !l.trim().is_empty()).collect();
+    let Some(last) = lines.pop() else {
+        return Err(anyhow::anyhow!("Tidak ada perubahan untuk dibatalkan"));
+    };
+    let v: Value = serde_json::from_str(last)?;
+    let path = v
+        .get("path")
+        .and_then(|p| p.as_str())
+        .ok_or_else(|| anyhow::anyhow!("Catatan cadangan rusak"))?;
+    let previous = v.get("previous").and_then(|p| p.as_str());
+
+    match previous {
+        Some(old) => std::fs::write(path, old)?,
+        None => {
+            // Berkas baru dibuat; undo berarti menghapusnya.
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    // Tulis ulang log tanpa entri terakhir.
+    let mut rest = lines.join("\n");
+    if !rest.is_empty() {
+        rest.push('\n');
+    }
+    std::fs::write(log, rest)?;
+
+    Ok(format!("Dibatalkan: {path}"))
+}
+
 fn write_file(args: Value) -> Result<ToolResult> {
     let path = args
         .get("path")
@@ -114,11 +218,18 @@ fn write_file(args: Value) -> Result<ToolResult> {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("Gagal membuat direktori {}", parent.display()))?;
     }
+
+    let previous = std::fs::read_to_string(&p).ok();
+    record_backup(&p, previous.as_deref())?;
     std::fs::write(&p, content).with_context(|| format!("Gagal menulis {}", p.display()))?;
-    Ok(ToolResult {
-        success: true,
-        output: format!("Berhasil menulis {} byte ke {}", content.len(), p.display()),
-    })
+
+    let diff = simple_diff(previous.as_deref().unwrap_or(""), content, 40);
+    let mut out = format!("Berhasil menulis {} byte ke {}", content.len(), p.display());
+    if !diff.is_empty() {
+        out.push_str("\n");
+        out.push_str(&diff);
+    }
+    Ok(ToolResult { success: true, output: out })
 }
 
 /// Ganti blok teks. Cocok persis dulu; bila gagal, cocokkan per baris dengan
@@ -203,13 +314,18 @@ fn edit_file(args: Value) -> Result<ToolResult> {
         anyhow::anyhow!("Tidak dapat menemukan teks lama dalam {}", p.display())
     })?;
 
+    let previous = content.clone();
+    record_backup(&p, Some(&previous))?;
     content = updated;
     std::fs::write(&p, &content).with_context(|| format!("Gagal menulis {}", p.display()))?;
 
-    Ok(ToolResult {
-        success: true,
-        output: format!("Berhasil mengedit {}", p.display()),
-    })
+    let diff = simple_diff(&previous, &content, 40);
+    let mut out = format!("Berhasil mengedit {}", p.display());
+    if !diff.is_empty() {
+        out.push_str("\n");
+        out.push_str(&diff);
+    }
+    Ok(ToolResult { success: true, output: out })
 }
 
 fn list_dir(args: Value) -> Result<ToolResult> {
@@ -599,6 +715,48 @@ mod tests {
     #[test]
     fn test_replace_fuzzy_returns_none_when_absent() {
         assert!(replace_fuzzy("abc\n", "zzz", "yyy").is_none());
+    }
+
+    #[test]
+    fn test_simple_diff_shows_changed_lines() {
+        let d = simple_diff("a\nb\nc\n", "a\nB\nc\n", 10);
+        assert!(d.contains("- b"));
+        assert!(d.contains("+ B"));
+        assert!(!d.contains("- a"));
+    }
+
+    #[test]
+    fn test_simple_diff_empty_when_same() {
+        assert_eq!(simple_diff("x\ny\n", "x\ny\n", 10), "");
+    }
+
+    #[test]
+    fn test_undo_restores_previous_content() {
+        let log = ".legus/t1.jsonl";
+        let _ = std::fs::remove_file(log);
+        let path = "undo_test.txt";
+        std::fs::write(path, "isi lama\n").unwrap();
+        record_backup_at(std::path::Path::new(path), Some("isi lama\n"), log).unwrap();
+        std::fs::write(path, "isi baru\n").unwrap();
+
+        undo_last_at(log).unwrap();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "isi lama\n");
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(log);
+    }
+
+    #[test]
+    fn test_undo_deletes_file_that_was_created() {
+        let log = ".legus/t2.jsonl";
+        let _ = std::fs::remove_file(log);
+        let path = "undo_new.txt";
+        let _ = std::fs::remove_file(path);
+        record_backup_at(std::path::Path::new(path), None, log).unwrap();
+        std::fs::write(path, "baru\n").unwrap();
+
+        undo_last_at(log).unwrap();
+        assert!(!std::path::Path::new(path).exists());
+        let _ = std::fs::remove_file(log);
     }
 
     #[test]

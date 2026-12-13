@@ -792,6 +792,7 @@ dependencies = [
  "legus-provider",
  "legus-runtime",
  "legus-session",
+ "legus-tools",
  "legus-tui",
  "tokio",
  "uuid",

@@ -209,6 +209,9 @@ pub async fn run_agent(
                         "\n[Tool: {}]\n{}\n",
                         tool_call.name, result_str
                     )));
+                } else {
+                    // CLI: tampilkan aktivitas tool (termasuk diff) ke stderr.
+                    eprintln!("[Tool: {}]\n{}\n", tool_call.name, result_str);
                 }
             }
 

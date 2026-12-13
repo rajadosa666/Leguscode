@@ -60,6 +60,9 @@ enum Commands {
         continue_last: bool,
     },
 
+    /// Batalkan perubahan berkas terakhir
+    Undo,
+
     /// Kelola sesi tersimpan
     Sessions {
         /// Hapus sesi dengan ID tertentu
@@ -193,6 +196,13 @@ async fn main() -> Result<()> {
                 None
             };
             legus_tui::run(provider.as_deref(), sid.as_deref()).await
+        }
+        Commands::Undo => {
+            match legus_tools::undo_last() {
+                Ok(msg) => println!("{msg}"),
+                Err(e) => println!("{e}"),
+            }
+            Ok(())
         }
         Commands::Sessions { delete } => {
             match delete {
