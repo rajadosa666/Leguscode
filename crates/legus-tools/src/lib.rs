@@ -181,11 +181,19 @@ fn run_bash(args: Value) -> Result<ToolResult> {
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow::anyhow!("'command' diperlukan untuk tool bash"))?;
 
-    let output = std::process::Command::new("sh")
-        .arg("-c")
-        .arg(command)
-        .output()
-        .map_err(|e| anyhow::anyhow!("Gagal menjalankan perintah: {e}"))?;
+    let output = if cfg!(target_os = "windows") {
+        std::process::Command::new("cmd")
+            .arg("/C")
+            .arg(command)
+            .output()
+            .map_err(|e| anyhow::anyhow!("Gagal menjalankan perintah: {e}"))?
+    } else {
+        std::process::Command::new("sh")
+            .arg("-c")
+            .arg(command)
+            .output()
+            .map_err(|e| anyhow::anyhow!("Gagal menjalankan perintah: {e}"))?
+    };
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
