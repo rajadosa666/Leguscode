@@ -154,6 +154,7 @@ impl Provider for OpenAICompatibleProvider {
                 serde_json::json!({
                     "role": m.role,
                     "content": m.content,
+                    "type": "text",
                 })
             })
             .collect();
