@@ -3,3 +3,5 @@
 legus.db
 legus_test_*.db
 legus.json
+stream.err
+tui.log

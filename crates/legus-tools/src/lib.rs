@@ -181,21 +181,48 @@ fn grep_files(args: Value) -> Result<ToolResult> {
     let re = regex::Regex::new(pattern).map_err(|e| anyhow::anyhow!("Regex tidak valid: {e}"))?;
     let mut results: Vec<String> = Vec::new();
 
-    for entry in std::fs::read_dir(&p)
-        .with_context(|| format!("Gagal membaca direktori {}", p.display()))?
-    {
-        let entry = entry.map_err(|e| anyhow::anyhow!("Gagal membaca entri: {e}"))?;
-        let path = entry.path();
-        if path.is_file() {
-            if let Ok(content) = std::fs::read_to_string(&path) {
+    // Telusuri rekursif, lewati direktori berat yang tidak berguna untuk pencarian kode.
+    const SKIP_DIRS: [&str; 6] = [".git", "target", "node_modules", ".harness", "dist", "build"];
+    const MAX_DEPTH: usize = 12;
+    const MAX_RESULTS: usize = 200;
+
+    fn walk(
+        dir: &std::path::Path,
+        re: &regex::Regex,
+        results: &mut Vec<String>,
+        depth: usize,
+    ) {
+        if depth > MAX_DEPTH || results.len() >= MAX_RESULTS {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            if results.len() >= MAX_RESULTS {
+                return;
+            }
+            let path = entry.path();
+            if path.is_dir() {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if SKIP_DIRS.contains(&name.as_ref()) {
+                    continue;
+                }
+                walk(&path, re, results, depth + 1);
+            } else if path.is_file() {
+                let Ok(content) = std::fs::read_to_string(&path) else { continue };
                 for (i, line) in content.lines().enumerate() {
                     if re.is_match(line) {
                         results.push(format!("{}:{}: {}", path.display(), i + 1, line));
+                        if results.len() >= MAX_RESULTS {
+                            return;
+                        }
                     }
                 }
             }
         }
     }
+
+    walk(&p, &re, &mut results, 0);
 
     Ok(ToolResult {
         success: true,

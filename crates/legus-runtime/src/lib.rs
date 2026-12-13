@@ -1,11 +1,8 @@
 use anyhow::{Context, Result};
 use legus_config::AppConfig;
-use legus_provider::{Message, ProviderRegistry, Tool, ToolFunction};
+use legus_provider::{DeltaFn, Message, ProviderRegistry, Tool, ToolFunction};
 use legus_tools::ToolRegistry;
 use tokio::sync::mpsc;
-
-/// Batas maksimum iterasi agent loop untuk mencegah loop tak terbatas.
-const MAX_ITERATIONS: usize = 10;
 
 /// Jumlah maksimum pesan yang dipertahankan dalam riwayat percakapan.
 /// Pesan lebih lama akan dipotong untuk mencegah overflow context window.
@@ -20,7 +17,7 @@ Jawab ringkas dalam bahasa yang dipakai pengguna.";
 
 /// Event yang dikirim ke TUI selama agent berjalan.
 pub enum UiEvent {
-    /// Teks bagian-bagian yang akan ditambahkan ke pesan asisten (streaming).
+    /// Potongan teks asisten (streaming).
     AssistantText(String),
     /// Perbarui status bar (misal: "thinking...", "ready").
     Status(String),
@@ -52,26 +49,34 @@ pub async fn run_agent(
     all_messages.push(Message::user(prompt));
 
     let tools: Vec<Tool> = tool_registry
-            .list()
-            .into_iter()
-            .map(|td| Tool {
-                r#type: "function".to_string(),
-                function: ToolFunction {
-                    name: td.name,
-                    description: td.description,
-                    parameters: td.parameters,
-                },
-            })
-            .collect();
+        .list()
+        .into_iter()
+        .map(|td| Tool {
+            r#type: "function".to_string(),
+            function: ToolFunction {
+                name: td.name,
+                description: td.description,
+                parameters: td.parameters,
+            },
+        })
+        .collect();
 
-    for _iteration in 0..MAX_ITERATIONS {
+    // Callback streaming yang meneruskan delta teks ke TUI bila ada.
+    let delta_cb = |s: String| {
+        if let Some(ref t) = tx {
+            let _ = t.send(UiEvent::AssistantText(s));
+        }
+    };
+
+    let max_iterations = config.max_iterations();
+
+    for _ in 0..max_iterations {
         if let Some(ref tx) = tx {
             let _ = tx.send(UiEvent::Status("thinking...".to_string()));
         }
 
-        // Potong riwayat pesan agar tidak melebihi batas context window
+        // Potong riwayat pesan agar tidak melebihi batas context window.
         if all_messages.len() > MAX_MESSAGES {
-            // Simpan pesan sistem di awal, ambil pesan terbaru dari sisa
             let system_messages: Vec<Message> = all_messages
                 .iter()
                 .filter(|m| m.role == "system")
@@ -83,55 +88,26 @@ pub async fn run_agent(
                 .cloned()
                 .collect();
             let keep = MAX_MESSAGES.saturating_sub(system_messages.len());
-            let trimmed: Vec<Message> = other_messages
-                .into_iter()
-                .rev()
-                .take(keep)
-                .rev()
-                .collect();
+            let trimmed: Vec<Message> = other_messages.into_iter().rev().take(keep).rev().collect();
             all_messages = system_messages.into_iter().chain(trimmed).collect();
         }
 
-        let completion = provider.chat_complete(&all_messages, &tools).await?;
+        let on_delta: Option<DeltaFn<'_>> = if tx.is_some() {
+            Some(&delta_cb)
+        } else {
+            None
+        };
 
-        // Jika ada teks tanpa tool call, selesaikan dengan streaming
-        if let Some(text) = &completion.text {
-            if completion.tool_calls.is_none() {
-                all_messages.push(Message::assistant(text));
-                if let Some(ref tx) = tx {
-                    // Kirim teks dalam potongan kecil untuk efek mengetik
-                    let mut sent = 0;
-                    let chunk = 8;
-                    while sent < text.len() {
-                        let end = (sent + chunk).min(text.len());
-                        let piece = &text[sent..end];
-                        let _ = tx.send(UiEvent::AssistantText(piece.to_string()));
-                        sent = end;
-                        tokio::time::sleep(tokio::time::Duration::from_millis(15)).await;
-                    }
-                    let _ = tx.send(UiEvent::Messages(all_messages.clone()));
-                }
-                return Ok((text.clone(), all_messages));
-            }
-        }
+        let completion = provider
+            .chat_complete(&all_messages, &tools, on_delta)
+            .await?;
 
-        // Jika ada tool call, eksekusi dan lanjutkan loop
+        // Ada tool call: simpan pesan assistant, eksekusi tool, ulangi.
         if let Some(tool_calls) = &completion.tool_calls {
-            // Pesan assistant harus membawa tool_calls agar provider dapat
-            // mencocokkan hasil tool pada iterasi berikutnya.
-            let mut assistant_msg = Message::assistant(
-                completion.text.as_deref().unwrap_or_default(),
-            );
+            let mut assistant_msg =
+                Message::assistant(completion.text.as_deref().unwrap_or_default());
             assistant_msg.tool_calls = Some(tool_calls.clone());
             all_messages.push(assistant_msg);
-
-            if let Some(text) = &completion.text {
-                if !text.is_empty() {
-                    if let Some(ref tx) = tx {
-                        let _ = tx.send(UiEvent::AssistantText(text.clone()));
-                    }
-                }
-            }
 
             for tool_call in tool_calls {
                 let result = tool_registry.execute(&tool_call.name, tool_call.arguments.clone());
@@ -153,16 +129,154 @@ pub async fn run_agent(
             continue;
         }
 
+        // Tidak ada tool call: ini jawaban final.
+        if let Some(text) = &completion.text {
+            all_messages.push(Message::assistant(text));
+            if let Some(ref tx) = tx {
+                let _ = tx.send(UiEvent::Messages(all_messages.clone()));
+            }
+            return Ok((text.clone(), all_messages));
+        }
+
         break;
     }
 
     Err(anyhow::anyhow!(
         "Agent loop mencapai batas maksimum {} iterasi tanpa teks final",
-        MAX_ITERATIONS
+        max_iterations
     ))
 }
 
 /// Inisialisasi ToolRegistry dengan default tools.
 pub fn default_tool_registry() -> ToolRegistry {
     legus_tools::default_tools()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use legus_provider::{Completion, Provider, ToolCall};
+    use serde_json::Value;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    /// Provider palsu: meminta satu tool call pada panggilan pertama,
+    /// lalu mengembalikan teks final. Mencatat berapa kali dipanggil.
+    struct MockProvider {
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Provider for MockProvider {
+        fn name(&self) -> &str {
+            "mock"
+        }
+
+        async fn chat_complete(
+            &self,
+            messages: &[Message],
+            _tools: &[Tool],
+            on_delta: Option<DeltaFn<'_>>,
+        ) -> Result<Completion> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                return Ok(Completion {
+                    text: None,
+                    tool_calls: Some(vec![ToolCall {
+                        id: "call_1".to_string(),
+                        name: "ls".to_string(),
+                        arguments: serde_json::json!({ "path": "." }),
+                    }]),
+                });
+            }
+            // Panggilan kedua harus membawa hasil tool dari panggilan pertama.
+            assert!(
+                messages.iter().any(|m| m.role == "tool"),
+                "pesan tool harus ada sebelum jawaban final"
+            );
+            let text = "selesai".to_string();
+            if let Some(cb) = on_delta {
+                cb(text.clone());
+            }
+            Ok(Completion {
+                text: Some(text),
+                tool_calls: None,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_agent_loop_executes_tool_then_returns_text() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let registry = ProviderRegistry::from_providers(vec![Box::new(MockProvider {
+            calls: calls.clone(),
+        })]);
+        let config = AppConfig {
+            providers: std::collections::HashMap::new(),
+            default_provider: None,
+            max_iterations: None,
+        };
+        let tools = default_tool_registry();
+
+        let (text, all) = run_agent(
+            "apa isi direktori?",
+            Some("mock"),
+            &registry,
+            &config,
+            Vec::new(),
+            &tools,
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(text, "selesai");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(all.iter().any(|m| m.role == "system"));
+        assert!(all.iter().any(|m| m.role == "tool"));
+        // Pesan assistant pemanggil tool harus menyimpan tool_calls.
+        assert!(all
+            .iter()
+            .any(|m| m.role == "assistant" && m.tool_calls.is_some()));
+    }
+
+    #[tokio::test]
+    async fn test_agent_loop_stops_at_max_iterations() {
+        struct Looping;
+        #[async_trait]
+        impl Provider for Looping {
+            fn name(&self) -> &str {
+                "loop"
+            }
+            async fn chat_complete(
+                &self,
+                _m: &[Message],
+                _t: &[Tool],
+                _d: Option<DeltaFn<'_>>,
+            ) -> Result<Completion> {
+                Ok(Completion {
+                    text: None,
+                    tool_calls: Some(vec![ToolCall {
+                        id: "c".to_string(),
+                        name: "ls".to_string(),
+                        arguments: Value::Null,
+                    }]),
+                })
+            }
+        }
+
+        let registry = ProviderRegistry::from_providers(vec![Box::new(Looping)]);
+        let config = AppConfig {
+            providers: std::collections::HashMap::new(),
+            default_provider: None,
+            max_iterations: Some(3),
+        };
+        let tools = default_tool_registry();
+
+        let err = run_agent("x", Some("loop"), &registry, &config, Vec::new(), &tools, None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("batas maksimum 3"));
+    }
 }

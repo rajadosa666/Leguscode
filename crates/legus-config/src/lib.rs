@@ -6,8 +6,10 @@ use std::path::PathBuf;
 /// Tipe provider LLM yang didukung.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum ProviderType {
-    /// Provider kompatibel OpenAI API (OpenAI, OpenRouter, Ollama, dll.)
+    /// Provider kompatibel OpenAI API (OpenAI, OpenRouter, Groq, Ollama, NVIDIA, dll.)
     OpenAICompatible,
+    /// Anthropic Messages API (Claude).
+    Anthropic,
 }
 
 /// Konfigurasi provider LLM tunggal.
@@ -17,6 +19,16 @@ pub struct ProviderConfig {
     pub base_url: Option<String>,
     pub api_key: Option<String>,
     pub model: String,
+    /// Batas waktu satu permintaan HTTP dalam detik. Default 60.
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+}
+
+impl ProviderConfig {
+    /// Timeout efektif untuk provider ini.
+    pub fn timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.timeout_secs.unwrap_or(60))
+    }
 }
 
 /// Konfigurasi keseluruhan Legus, dibaca dari berkas JSON dan/atau environment variable.
@@ -24,13 +36,18 @@ pub struct ProviderConfig {
 pub struct AppConfig {
     pub providers: HashMap<String, ProviderConfig>,
     pub default_provider: Option<String>,
+    /// Batas iterasi agent loop. Default 10.
+    #[serde(default)]
+    pub max_iterations: Option<usize>,
 }
+
 
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
             providers: HashMap::new(),
             default_provider: None,
+            max_iterations: None,
         }
     }
 }
@@ -53,6 +70,11 @@ impl AppConfig {
     /// Dapatkan konfigurasi provider dengan nama tertentu.
     pub fn provider(&self, name: &str) -> Option<&ProviderConfig> {
         self.providers.get(name)
+    }
+
+    /// Batas iterasi agent loop yang berlaku.
+    pub fn max_iterations(&self) -> usize {
+        self.max_iterations.unwrap_or(10)
     }
 
     /// Dapatkan provider default atau pertama yang tersedia.
@@ -85,6 +107,7 @@ mod tests {
                 base_url: Some("http://localhost:11434/v1".to_string()),
                 api_key: Some("ollama".to_string()),
                 model: "qwen2.5:7b".to_string(),
+                timeout_secs: None,
             },
         );
         providers.insert(
@@ -94,12 +117,14 @@ mod tests {
                 base_url: Some("https://api.openai.com/v1".to_string()),
                 api_key: Some("sk-...".to_string()),
                 model: "gpt-4o-mini".to_string(),
+                timeout_secs: None,
             },
         );
 
         let config = AppConfig {
             providers,
             default_provider: Some("ollama".to_string()),
+            max_iterations: None,
         };
 
         assert_eq!(config.default_provider_name(), Some("ollama"));
@@ -108,6 +133,7 @@ mod tests {
         let config_no_default = AppConfig {
             providers: config.providers.clone(),
             default_provider: None,
+            max_iterations: None,
         };
         let first = config_no_default.default_provider_name();
         assert!(first.is_some());
@@ -124,11 +150,13 @@ mod tests {
                 base_url: None,
                 api_key: None,
                 model: "test-model".to_string(),
+                timeout_secs: None,
             },
         );
         let config = AppConfig {
             providers,
             default_provider: None,
+            max_iterations: None,
         };
         assert!(config.provider("test").is_some());
         assert!(config.provider("nonexistent").is_none());

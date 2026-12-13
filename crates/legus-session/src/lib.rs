@@ -114,6 +114,33 @@ impl SessionStore {
         }
         Ok(messages)
     }
+
+    /// Daftar semua sesi, terbaru lebih dulu.
+    pub fn list_sessions(&self) -> Result<Vec<(String, String)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, updated_at FROM sessions ORDER BY updated_at DESC")?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Hapus sesi beserta seluruh pesannya.
+    pub fn delete_session(&mut self, session_id: &str) -> Result<()> {
+        // Hapus pesan lebih dulu agar tidak melanggar foreign key.
+        self.conn.execute(
+            "DELETE FROM messages WHERE session_id = ?1",
+            params![session_id],
+        )?;
+        self.conn.execute(
+            "DELETE FROM sessions WHERE id = ?1",
+            params![session_id],
+        )?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

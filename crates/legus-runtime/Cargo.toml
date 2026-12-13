@@ -10,3 +10,7 @@ legus-config = { path = "../legus-config" }
 anyhow = { workspace = true }
 tokio = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
+
+[dev-dependencies]
+async-trait = { workspace = true }
+serde_json = { workspace = true }

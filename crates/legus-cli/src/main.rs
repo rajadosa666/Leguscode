@@ -31,6 +31,10 @@ enum Commands {
         /// ID sesi untuk dilanjutkan (jika tidak ada, sesi baru dibuat)
         #[arg(long)]
         session: Option<String>,
+
+        /// Tampilkan teks secara streaming ke stderr saat respons berjalan
+        #[arg(long)]
+        stream: bool,
     },
 
     /// Jalankan TUI interaktif
@@ -42,6 +46,13 @@ enum Commands {
         /// ID sesi untuk dimuat
         #[arg(long)]
         session: Option<String>,
+    },
+
+    /// Kelola sesi tersimpan
+    Sessions {
+        /// Hapus sesi dengan ID tertentu
+        #[arg(long, short = 'd')]
+        delete: Option<String>,
     },
 }
 
@@ -63,7 +74,7 @@ async fn main() -> Result<()> {
     let tool_registry = default_tool_registry();
 
     match cli.command {
-        Commands::Run { prompt, provider, session } => {
+        Commands::Run { prompt, provider, session, stream } => {
             // Muat pesan dari sesi yang ada
             let sid = session
                 .clone()
@@ -87,16 +98,38 @@ async fn main() -> Result<()> {
                 .collect();
 
             let existing_count = messages.len();
-            let (result, all_messages) = run_agent(
+
+            // Bila --stream dipakai, teruskan delta teks ke stderr sambil berjalan.
+            let (tx, drain) = if stream {
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                let handle = tokio::spawn(async move {
+                    while let Some(ev) = rx.recv().await {
+                        if let legus_runtime::UiEvent::AssistantText(s) = ev {
+                            eprint!("{s}");
+                        }
+                    }
+                });
+                (Some(tx), Some(handle))
+            } else {
+                (None, None)
+            };
+
+            let run_result = run_agent(
                 &prompt,
                 provider.as_deref(),
                 &registry,
                 &config,
                 messages,
                 &tool_registry,
-                None,
+                tx,
             )
-            .await?;
+            .await;
+
+            if let Some(handle) = drain {
+                let _ = handle.await;
+            }
+
+            let (result, all_messages) = run_result?;
 
             // Simpan pesan baru. System prompt dibuang dulu agar index
             // existing_count tetap sejajar, dan tidak menumpuk di database.
@@ -113,6 +146,25 @@ async fn main() -> Result<()> {
         }
         Commands::Tui { provider, session } => {
             legus_tui::run(provider.as_deref(), session.as_deref()).await
+        }
+        Commands::Sessions { delete } => {
+            match delete {
+                Some(id) => {
+                    session_store.delete_session(&id)?;
+                    println!("Sesi {id} dihapus.");
+                }
+                None => {
+                    let list = session_store.list_sessions()?;
+                    if list.is_empty() {
+                        println!("Belum ada sesi.");
+                    } else {
+                        for (id, updated) in list {
+                            println!("{id}  ({updated})");
+                        }
+                    }
+                }
+            }
+            Ok(())
         }
     }
 }

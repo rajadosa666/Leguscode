@@ -1,11 +1,15 @@
 use anyhow::{Context, Result};
 use async_trait::async_trait;
+use futures_util::StreamExt;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::time::Duration;
 
 use legus_config::{ProviderConfig, ProviderType};
+
+/// Callback untuk potongan teks saat streaming. Dipanggil per delta dari provider.
+pub type DeltaFn<'a> = &'a (dyn Fn(String) + Send + Sync);
 
 /// Pesan dalam percakapan LLM.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -134,20 +138,44 @@ pub struct ToolFunction {
 #[async_trait]
 pub trait Provider: Send + Sync {
     fn name(&self) -> &str;
+    /// Kirim percakapan dan dapatkan completion.
+    ///
+    /// Bila `on_delta` diberikan, provider yang mendukung streaming akan
+    /// memanggilnya untuk tiap potongan teks selama respons berjalan.
     async fn chat_complete(
         &self,
         messages: &[Message],
         tools: &[Tool],
+        on_delta: Option<DeltaFn<'_>>,
     ) -> Result<Completion>;
 }
 
-/// Adapter untuk provider yang kompatibel dengan OpenAI API (OpenAI, OpenRouter, Ollama, dll.).
+/// Hasil parsing satu event SSE.
+fn sse_json(line: &str) -> Option<Value> {
+    let data = line.strip_prefix("data:")?.trim();
+    if data.is_empty() || data == "[DONE]" {
+        return None;
+    }
+    serde_json::from_str::<Value>(data).ok()
+}
+
+/// Akumulator tool call dari delta streaming (dikelompokkan per index).
+#[derive(Default)]
+struct ToolAcc {
+    id: String,
+    name: String,
+    args: String,
+}
+
+/// Adapter untuk provider yang kompatibel dengan OpenAI API
+/// (OpenAI, OpenRouter, Groq, Ollama, NVIDIA, dll.).
 pub struct OpenAICompatibleProvider {
     name: String,
     base_url: String,
     api_key: Option<String>,
     model: String,
     client: Client,
+    timeout: Duration,
 }
 
 impl OpenAICompatibleProvider {
@@ -157,9 +185,9 @@ impl OpenAICompatibleProvider {
             .as_ref()
             .context("base_url diperlukan untuk provider OpenAI-compatible")?
             .clone();
-        let model = config.model.clone();
+        let timeout = config.timeout();
         let client = Client::builder()
-            .timeout(Duration::from_secs(60))
+            .timeout(timeout)
             .build()
             .context("Gagal membangun HTTP client")?;
 
@@ -167,50 +195,13 @@ impl OpenAICompatibleProvider {
             name: name.to_string(),
             base_url: base_url.trim_end_matches('/').to_string(),
             api_key: config.api_key.clone(),
-            model,
+            model: config.model.clone(),
             client,
+            timeout,
         })
     }
 
-    async fn post_chat(&self, body: Value) -> Result<Value> {
-        let url = format!("{}/chat/completions", self.base_url);
-        let mut req = self.client.post(&url).json(&body);
-
-        if let Some(ref key) = self.api_key {
-            req = req.bearer_auth(key);
-        }
-
-        let resp = tokio::time::timeout(Duration::from_secs(60), req.send())
-            .await
-            .context("Waktu habis saat mengirim permintaan ke provider")?
-            .context("Gagal mengirim permintaan ke provider")?;
-        let status = resp.status();
-        let text = resp.text().await.context("Gagal membaca respons provider")?;
-
-        if !status.is_success() {
-            return Err(anyhow::anyhow!(
-                "Provider {} mengembalikan status {}: {}",
-                self.name,
-                status,
-                text
-            ));
-        }
-
-        serde_json::from_str::<Value>(&text).context("Gagal menguraikan respons JSON dari provider")
-    }
-}
-
-#[async_trait]
-impl Provider for OpenAICompatibleProvider {
-    fn name(&self) -> &str {
-        &self.name
-    }
-
-    async fn chat_complete(
-        &self,
-        messages: &[Message],
-        tools: &[Tool],
-    ) -> Result<Completion> {
+    fn build_body(&self, messages: &[Message], tools: &[Tool], stream: bool) -> Result<Value> {
         let msgs: Vec<Value> = messages
             .iter()
             .map(|m| {
@@ -249,34 +240,371 @@ impl Provider for OpenAICompatibleProvider {
                 Value::String("auto".to_string()),
             );
         }
+        if stream {
+            body.as_object_mut()
+                .unwrap()
+                .insert("stream".to_string(), Value::Bool(true));
+        }
+        Ok(body)
+    }
 
-        let value = self.post_chat(body).await?;
-        let choices = value
+    async fn send(&self, body: Value) -> Result<reqwest::Response> {
+        let url = format!("{}/chat/completions", self.base_url);
+        let mut req = self.client.post(&url).json(&body);
+        if let Some(ref key) = self.api_key {
+            req = req.bearer_auth(key);
+        }
+        let resp = tokio::time::timeout(self.timeout, req.send())
+            .await
+            .context("Waktu habis saat mengirim permintaan ke provider")?
+            .context("Gagal mengirim permintaan ke provider")?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(anyhow::anyhow!(
+                "Provider {} mengembalikan status {}: {}",
+                self.name,
+                status,
+                text
+            ));
+        }
+        Ok(resp)
+    }
+
+    /// Jalur streaming: baca SSE, panggil callback per delta teks.
+    async fn stream_chat(
+        &self,
+        messages: &[Message],
+        tools: &[Tool],
+        on_delta: DeltaFn<'_>,
+    ) -> Result<Completion> {
+        let body = self.build_body(messages, tools, true)?;
+        let resp = self.send(body).await?;
+
+        let mut text = String::new();
+        let mut tool_accs: std::collections::BTreeMap<u64, ToolAcc> =
+            std::collections::BTreeMap::new();
+        let mut buf = String::new();
+        let mut stream = resp.bytes_stream();
+
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.context("Gagal membaca stream dari provider")?;
+            buf.push_str(&String::from_utf8_lossy(&chunk));
+
+            // SSE memisahkan event dengan newline.
+            while let Some(pos) = buf.find('\n') {
+                let line = buf[..pos].trim_end_matches('\r').to_string();
+                buf.drain(..=pos);
+                let Some(v) = sse_json(&line) else { continue };
+
+                let delta = v
+                    .get("choices")
+                    .and_then(|c| c.as_array())
+                    .and_then(|a| a.first())
+                    .and_then(|c| c.get("delta"));
+                let Some(delta) = delta else { continue };
+
+                if let Some(piece) = delta.get("content").and_then(|c| c.as_str()) {
+                    if !piece.is_empty() {
+                        text.push_str(piece);
+                        on_delta(piece.to_string());
+                    }
+                }
+
+                if let Some(calls) = delta.get("tool_calls").and_then(|c| c.as_array()) {
+                    for call in calls {
+                        let idx = call.get("index").and_then(|i| i.as_u64()).unwrap_or(0);
+                        let acc = tool_accs.entry(idx).or_default();
+                        if let Some(id) = call.get("id").and_then(|x| x.as_str()) {
+                            acc.id = id.to_string();
+                        }
+                        if let Some(f) = call.get("function") {
+                            if let Some(n) = f.get("name").and_then(|x| x.as_str()) {
+                                if !n.is_empty() {
+                                    acc.name = n.to_string();
+                                }
+                            }
+                            if let Some(a) = f.get("arguments").and_then(|x| x.as_str()) {
+                                acc.args.push_str(a);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let tool_calls: Vec<ToolCall> = tool_accs
+            .into_values()
+            .filter(|a| !a.name.is_empty())
+            .map(|a| ToolCall {
+                id: a.id,
+                name: a.name,
+                arguments: serde_json::from_str(&a.args).unwrap_or(Value::Null),
+            })
+            .collect();
+
+        Ok(Completion {
+            text: if text.is_empty() { None } else { Some(text) },
+            tool_calls: if tool_calls.is_empty() { None } else { Some(tool_calls) },
+        })
+    }
+
+    /// Jalur non-streaming.
+    async fn plain_chat(&self, messages: &[Message], tools: &[Tool]) -> Result<Completion> {
+        let body = self.build_body(messages, tools, false)?;
+        let resp = self.send(body).await?;
+        let text = resp.text().await.context("Gagal membaca respons provider")?;
+        let value: Value =
+            serde_json::from_str(&text).context("Gagal menguraikan respons JSON dari provider")?;
+
+        let message = value
             .get("choices")
             .and_then(|c| c.as_array())
-            .context("Respons tidak memiliki 'choices'")?;
+            .and_then(|a| a.first())
+            .and_then(|c| c.get("message"))
+            .context("Respons tidak memiliki 'choices[0].message'")?;
 
-        if let Some(first) = choices.first() {
-            let message = first
-                .get("message")
-                .context("Pilihan tidak memiliki 'message'")?;
+        let content = message
+            .get("content")
+            .and_then(|c| c.as_str())
+            .map(|s| s.to_string());
 
-            let text = message.get("content").and_then(|c| c.as_str()).map(|s| s.to_string());
+        let tool_calls: Option<Vec<ToolCall>> = message
+            .get("tool_calls")
+            .and_then(|tc| tc.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|tc| serde_json::from_value::<ToolCall>(tc.clone()).ok())
+                    .collect()
+            })
+            .filter(|v: &Vec<ToolCall>| !v.is_empty());
 
-            let tool_calls: Option<Vec<ToolCall>> = message
-                .get("tool_calls")
-                .and_then(|tc| tc.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|tc| serde_json::from_value::<ToolCall>(tc.clone()).ok())
-                        .collect()
-                })
-                .filter(|v: &Vec<ToolCall>| !v.is_empty());
+        Ok(Completion {
+            text: content,
+            tool_calls,
+        })
+    }
+}
 
-            Ok(Completion { text, tool_calls })
-        } else {
-            Err(anyhow::anyhow!("Tidak ada pilihan dalam respons provider"))
+#[async_trait]
+impl Provider for OpenAICompatibleProvider {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    async fn chat_complete(
+        &self,
+        messages: &[Message],
+        tools: &[Tool],
+        on_delta: Option<DeltaFn<'_>>,
+    ) -> Result<Completion> {
+        match on_delta {
+            Some(cb) => self.stream_chat(messages, tools, cb).await,
+            None => self.plain_chat(messages, tools).await,
         }
+    }
+}
+
+/// Adapter untuk Anthropic Messages API.
+pub struct AnthropicProvider {
+    name: String,
+    base_url: String,
+    api_key: String,
+    model: String,
+    max_tokens: u32,
+    client: Client,
+    timeout: Duration,
+}
+
+impl AnthropicProvider {
+    pub fn new(config: &ProviderConfig, name: &str) -> Result<Self> {
+        let base_url = config
+            .base_url
+            .clone()
+            .unwrap_or_else(|| "https://api.anthropic.com/v1".to_string());
+        let api_key = config
+            .api_key
+            .clone()
+            .context("api_key diperlukan untuk provider Anthropic")?;
+        let timeout = config.timeout();
+        let client = Client::builder()
+            .timeout(timeout)
+            .build()
+            .context("Gagal membangun HTTP client")?;
+        Ok(Self {
+            name: name.to_string(),
+            base_url: base_url.trim_end_matches('/').to_string(),
+            api_key,
+            model: config.model.clone(),
+            max_tokens: 4096,
+            client,
+            timeout,
+        })
+    }
+
+    /// Susun `messages` Anthropic: system dipisah, tool result masuk sebagai user.
+    fn build_messages(&self, messages: &[Message]) -> (Option<String>, Vec<Value>) {
+        let mut system_parts: Vec<String> = Vec::new();
+        let mut out: Vec<Value> = Vec::new();
+
+        for m in messages {
+            match m.role.as_str() {
+                "system" => system_parts.push(m.content.clone()),
+                "tool" => out.push(serde_json::json!({
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": m.tool_call_id.clone().unwrap_or_default(),
+                        "content": m.content,
+                    }],
+                })),
+                "assistant" => {
+                    let mut blocks: Vec<Value> = Vec::new();
+                    if !m.content.is_empty() {
+                        blocks.push(serde_json::json!({"type":"text","text":m.content}));
+                    }
+                    if let Some(ref calls) = m.tool_calls {
+                        for c in calls {
+                            blocks.push(serde_json::json!({
+                                "type": "tool_use",
+                                "id": c.id,
+                                "name": c.name,
+                                "input": c.arguments,
+                            }));
+                        }
+                    }
+                    if blocks.is_empty() {
+                        blocks.push(serde_json::json!({"type":"text","text":""}));
+                    }
+                    out.push(serde_json::json!({"role":"assistant","content":blocks}));
+                }
+                _ => out.push(serde_json::json!({
+                    "role": "user",
+                    "content": [{ "type": "text", "text": m.content }],
+                })),
+            }
+        }
+
+        let system = if system_parts.is_empty() {
+            None
+        } else {
+            Some(system_parts.join("\n"))
+        };
+        (system, out)
+    }
+}
+
+#[async_trait]
+impl Provider for AnthropicProvider {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    async fn chat_complete(
+        &self,
+        messages: &[Message],
+        tools: &[Tool],
+        on_delta: Option<DeltaFn<'_>>,
+    ) -> Result<Completion> {
+        let (system, msgs) = self.build_messages(messages);
+
+        let mut body = serde_json::json!({
+            "model": self.model,
+            "max_tokens": self.max_tokens,
+            "messages": msgs,
+        });
+        if let Some(sys) = system {
+            body.as_object_mut()
+                .unwrap()
+                .insert("system".to_string(), Value::String(sys));
+        }
+        if !tools.is_empty() {
+            let t: Vec<Value> = tools
+                .iter()
+                .map(|t| {
+                    serde_json::json!({
+                        "name": t.function.name,
+                        "description": t.function.description,
+                        "input_schema": t.function.parameters,
+                    })
+                })
+                .collect();
+            body.as_object_mut()
+                .unwrap()
+                .insert("tools".to_string(), Value::Array(t));
+        }
+
+        let url = format!("{}/messages", self.base_url);
+        let resp = tokio::time::timeout(
+            self.timeout,
+            self.client
+                .post(&url)
+                .header("x-api-key", &self.api_key)
+                .header("anthropic-version", "2023-06-01")
+                .json(&body)
+                .send(),
+        )
+        .await
+        .context("Waktu habis saat mengirim permintaan ke Anthropic")?
+        .context("Gagal mengirim permintaan ke Anthropic")?;
+
+        let status = resp.status();
+        let raw = resp.text().await.context("Gagal membaca respons Anthropic")?;
+        if !status.is_success() {
+            return Err(anyhow::anyhow!(
+                "Provider {} mengembalikan status {}: {}",
+                self.name,
+                status,
+                raw
+            ));
+        }
+
+        let value: Value =
+            serde_json::from_str(&raw).context("Gagal menguraikan respons Anthropic")?;
+        let blocks = value
+            .get("content")
+            .and_then(|c| c.as_array())
+            .context("Respons Anthropic tidak memiliki 'content'")?;
+
+        let mut text = String::new();
+        let mut calls: Vec<ToolCall> = Vec::new();
+        for b in blocks {
+            match b.get("type").and_then(|t| t.as_str()) {
+                Some("text") => {
+                    if let Some(t) = b.get("text").and_then(|x| x.as_str()) {
+                        text.push_str(t);
+                    }
+                }
+                Some("tool_use") => {
+                    calls.push(ToolCall {
+                        id: b
+                            .get("id")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or_default()
+                            .to_string(),
+                        name: b
+                            .get("name")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or_default()
+                            .to_string(),
+                        arguments: b.get("input").cloned().unwrap_or(Value::Null),
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(cb) = on_delta {
+            if !text.is_empty() {
+                cb(text.clone());
+            }
+        }
+
+        Ok(Completion {
+            text: if text.is_empty() { None } else { Some(text) },
+            tool_calls: if calls.is_empty() { None } else { Some(calls) },
+        })
     }
 }
 
@@ -287,22 +615,28 @@ pub struct ProviderRegistry {
 }
 
 impl ProviderRegistry {
+    /// Bangun registry dari konfigurasi aplikasi.
     pub fn from_config(config: &legus_config::AppConfig) -> Result<Self> {
         let mut providers: Vec<Box<dyn Provider>> = Vec::new();
-
         for (name, cfg) in &config.providers {
-            match cfg.r#type {
+            let provider: Box<dyn Provider> = match cfg.r#type {
                 ProviderType::OpenAICompatible => {
-                    let provider: Box<dyn Provider> =
-                        Box::new(OpenAICompatibleProvider::new(cfg, name)?);
-                    providers.push(provider);
+                    Box::new(OpenAICompatibleProvider::new(cfg, name)?)
                 }
-            }
+                ProviderType::Anthropic => Box::new(AnthropicProvider::new(cfg, name)?),
+            };
+            providers.push(provider);
         }
-
         Ok(Self {
             providers: std::sync::Arc::new(providers),
         })
+    }
+
+    /// Bangun registry dari provider yang sudah dibuat (dipakai untuk pengujian).
+    pub fn from_providers(providers: Vec<Box<dyn Provider>>) -> Self {
+        Self {
+            providers: std::sync::Arc::new(providers),
+        }
     }
 
     pub fn get(&self, name: &str) -> Option<&dyn Provider> {
@@ -312,5 +646,76 @@ impl ProviderRegistry {
     pub fn default(&self, config: &legus_config::AppConfig) -> Option<&dyn Provider> {
         let name = config.default_provider_name()?;
         self.get(name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_toolcall_deserialize_parses_string_arguments() {
+        let v = serde_json::json!({
+            "id": "call_1",
+            "type": "function",
+            "function": { "name": "read", "arguments": "{\"path\":\"a.txt\"}" }
+        });
+        let tc: ToolCall = serde_json::from_value(v).unwrap();
+        assert_eq!(tc.id, "call_1");
+        assert_eq!(tc.name, "read");
+        assert_eq!(tc.arguments.get("path").unwrap(), "a.txt");
+    }
+
+    #[test]
+    fn test_toolcall_serialize_uses_openai_shape() {
+        let tc = ToolCall {
+            id: "x".to_string(),
+            name: "ls".to_string(),
+            arguments: serde_json::json!({"path": "."}),
+        };
+        let v = serde_json::to_value(&tc).unwrap();
+        assert_eq!(v["type"], "function");
+        assert_eq!(v["function"]["name"], "ls");
+        // arguments harus string JSON, bukan objek.
+        assert!(v["function"]["arguments"].is_string());
+    }
+
+    #[test]
+    fn test_message_tool_has_tool_call_id() {
+        let m = Message::tool("call_9", "isi");
+        assert_eq!(m.tool_call_id.as_deref(), Some("call_9"));
+        let v = serde_json::to_value(&m).unwrap();
+        assert_eq!(v["tool_call_id"], "call_9");
+        assert_eq!(v["role"], "tool");
+    }
+
+    #[test]
+    fn test_sse_json_parsing() {
+        assert!(sse_json("data: [DONE]").is_none());
+        assert!(sse_json("").is_none());
+        let v = sse_json("data: {\"a\":1}").unwrap();
+        assert_eq!(v["a"], 1);
+    }
+
+    #[test]
+    fn test_anthropic_maps_tool_result_to_user() {
+        let cfg = ProviderConfig {
+            r#type: ProviderType::Anthropic,
+            base_url: None,
+            api_key: Some("k".to_string()),
+            model: "claude".to_string(),
+            timeout_secs: None,
+        };
+        let p = AnthropicProvider::new(&cfg, "anthropic").unwrap();
+        let msgs = vec![
+            Message::system("sys"),
+            Message::user("hai"),
+            Message::tool("call_1", "hasil"),
+        ];
+        let (system, out) = p.build_messages(&msgs);
+        assert_eq!(system.as_deref(), Some("sys"));
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[1]["role"], "user");
+        assert_eq!(out[1]["content"][0]["type"], "tool_result");
     }
 }

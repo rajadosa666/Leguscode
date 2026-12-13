@@ -10,4 +10,5 @@ anyhow = { workspace = true }
 reqwest = { workspace = true }
 tokio = { workspace = true }
 async-trait = { workspace = true }
+futures-util = { workspace = true }
 legus-config = { path = "../legus-config" }
