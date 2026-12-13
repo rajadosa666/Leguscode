@@ -1,0 +1,10 @@
+[package]
+name = "legus-session"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+rusqlite = { workspace = true }
+uuid = { workspace = true }
+anyhow = { workspace = true }
+serde = { workspace = true, features = ["derive"] }

@@ -1,0 +1,17 @@
+[package]
+name = "legus-tui"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = { workspace = true }
+tokio = { workspace = true }
+ratatui = { workspace = true }
+crossterm = { workspace = true }
+legus-runtime = { path = "../legus-runtime" }
+legus-provider = { path = "../legus-provider" }
+legus-config = { path = "../legus-config" }
+legus-session = { path = "../legus-session" }
+legus-tools = { path = "../legus-tools" }
+serde_json = { workspace = true }
+uuid = { workspace = true, features = ["v4"] }
