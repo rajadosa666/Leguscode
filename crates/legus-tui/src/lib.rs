@@ -310,17 +310,19 @@ pub async fn run(provider_name: Option<&str>, session_id: Option<&str>) -> Resul
                                     let config_clone = config.clone();
 
                                     // Kumpulkan pesan saat ini untuk dikirim ke agent
+                                    // Hanya putar ulang percakapan teks; pesan tool dan
+                                    // assistant kosong tidak dapat direkonstruksi.
                                     let current_messages: Vec<Message> = app
                                         .messages
                                         .iter()
+                                        .filter(|(role, content)| {
+                                            role != "tool"
+                                                && !(role == "assistant" && content.trim().is_empty())
+                                        })
                                         .map(|(role, content)| match role.as_str() {
-                                            "tool" => Message::tool("", content),
-                                            _ => Message {
-                                                role: role.clone(),
-                                                content: content.clone(),
-                                                tool_call_id: None,
-                                                tool_calls: None,
-                                            },
+                                            "user" => Message::user(content),
+                                            "assistant" => Message::assistant(content),
+                                            _ => Message::system(content),
                                         })
                                         .collect();
 
