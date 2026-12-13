@@ -73,10 +73,13 @@ async fn main() -> Result<()> {
             session_store.ensure_session(&sid)?;
 
             let existing = session_store.get_messages(sid.as_str())?;
+            // Hanya putar ulang percakapan teks. Pesan tool dan pesan assistant
+            // kosong tidak dapat direkonstruksi tanpa tool_call_id/tool_calls
+            // yang dipersist, dan provider menolaknya bila dikirim ulang.
             let messages: Vec<Message> = existing
                 .into_iter()
+                .filter(|m| m.role != "tool" && !(m.role == "assistant" && m.content.trim().is_empty()))
                 .map(|m| match m.role.as_str() {
-                    "tool" => Message::tool("", &m.content),
                     "user" => Message::user(&m.content),
                     "assistant" => Message::assistant(&m.content),
                     _ => Message::system(&m.content),
@@ -95,8 +98,13 @@ async fn main() -> Result<()> {
             )
             .await?;
 
-            // Simpan pesan baru (kecuali yang sudah ada)
-            for m in all_messages.iter().skip(existing_count) {
+            // Simpan pesan baru. System prompt dibuang dulu agar index
+            // existing_count tetap sejajar, dan tidak menumpuk di database.
+            for m in all_messages
+                .iter()
+                .filter(|m| m.role != "system")
+                .skip(existing_count)
+            {
                 session_store.add_message(&sid, m.role.as_str(), m.content.as_str())?;
             }
 

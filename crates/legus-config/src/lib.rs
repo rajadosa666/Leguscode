@@ -24,7 +24,6 @@ pub struct ProviderConfig {
 pub struct AppConfig {
     pub providers: HashMap<String, ProviderConfig>,
     pub default_provider: Option<String>,
-    pub default_model: Option<String>,
 }
 
 impl Default for AppConfig {
@@ -32,7 +31,6 @@ impl Default for AppConfig {
         Self {
             providers: HashMap::new(),
             default_provider: None,
-            default_model: None,
         }
     }
 }
@@ -102,7 +100,6 @@ mod tests {
         let config = AppConfig {
             providers,
             default_provider: Some("ollama".to_string()),
-            default_model: None,
         };
 
         assert_eq!(config.default_provider_name(), Some("ollama"));
@@ -111,7 +108,6 @@ mod tests {
         let config_no_default = AppConfig {
             providers: config.providers.clone(),
             default_provider: None,
-            default_model: None,
         };
         let first = config_no_default.default_provider_name();
         assert!(first.is_some());
@@ -133,7 +129,6 @@ mod tests {
         let config = AppConfig {
             providers,
             default_provider: None,
-            default_model: None,
         };
         assert!(config.provider("test").is_some());
         assert!(config.provider("nonexistent").is_none());

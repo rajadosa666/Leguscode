@@ -11,6 +11,13 @@ const MAX_ITERATIONS: usize = 10;
 /// Pesan lebih lama akan dipotong untuk mencegah overflow context window.
 const MAX_MESSAGES: usize = 20;
 
+/// Instruksi dasar agar model bertindak sebagai agent coding, bukan chatbot.
+const SYSTEM_PROMPT: &str = "Kamu adalah Legus, agent coding di terminal. \
+Gunakan tool yang tersedia untuk membaca, menulis, mengedit, dan mencari berkas \
+sebelum menjawab pertanyaan tentang isi repositori. Jangan mengarang isi berkas: \
+baca dulu dengan tool. Path selalu relatif terhadap direktori kerja. \
+Jawab ringkas dalam bahasa yang dipakai pengguna.";
+
 /// Event yang dikirim ke TUI selama agent berjalan.
 pub enum UiEvent {
     /// Teks bagian-bagian yang akan ditambahkan ke pesan asisten (streaming).
@@ -39,6 +46,9 @@ pub async fn run_agent(
         .context("Tidak ada provider yang tersedia")?;
 
     let mut all_messages = messages;
+    if !all_messages.iter().any(|m| m.role == "system") {
+        all_messages.insert(0, Message::system(SYSTEM_PROMPT));
+    }
     all_messages.push(Message::user(prompt));
 
     let tools: Vec<Tool> = tool_registry
