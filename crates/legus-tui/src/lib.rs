@@ -35,6 +35,8 @@ struct App {
     assistant_partial: String,
     /// Berapa baris digulir ke atas dari dasar. 0 berarti mengikuti pesan terbaru.
     scroll_back: u16,
+    /// Permintaan izin yang menunggu jawaban user: (perintah, kanal balasan).
+    pending_permission: Option<(String, tokio::sync::oneshot::Sender<bool>)>,
     agent_running: bool,
 }
 
@@ -49,6 +51,7 @@ impl App {
             status: "ready".to_string(),
             assistant_partial: String::new(),
             scroll_back: 0,
+            pending_permission: None,
             agent_running: false,
         }
     }
@@ -184,20 +187,36 @@ fn render(
         let scroll = scroll_offset(line_count, inner_h, app.scroll_back);
         f.render_widget(messages.scroll((scroll, 0)), chunks[1]);
 
-        // Input bar
-        let input_paragraph = Paragraph::new(app.input.as_str()).block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(format!(" describe a task... [{}] ", app.provider_name)),
-        );
-        f.render_widget(input_paragraph, chunks[2]);
+        // Input bar, atau prompt izin bila agent menunggu konfirmasi.
+        if let Some((cmd, _)) = &app.pending_permission {
+            let ask = Paragraph::new(Line::from(vec![
+                Span::styled("y", Style::default().fg(Color::Green)),
+                Span::raw(" jalankan  "),
+                Span::styled("n", Style::default().fg(Color::Red)),
+                Span::raw(" tolak"),
+            ]))
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(Color::Yellow))
+                    .title(format!(" izin shell? {cmd} ")),
+            );
+            f.render_widget(ask, chunks[2]);
+        } else {
+            let input_paragraph = Paragraph::new(app.input.as_str()).block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(format!(" describe a task... [{}] ", app.provider_name)),
+            );
+            f.render_widget(input_paragraph, chunks[2]);
 
-        // Cursor position inside input bar
-        let input_x = chunks[2].x + 2 + app.cursor_pos as u16;
-        f.set_cursor(
-            input_x.min(chunks[2].x + chunks[2].width.saturating_sub(2)),
-            chunks[2].y + 1,
-        );
+            // Cursor position inside input bar
+            let input_x = chunks[2].x + 2 + app.cursor_pos as u16;
+            f.set_cursor(
+                input_x.min(chunks[2].x + chunks[2].width.saturating_sub(2)),
+                chunks[2].y + 1,
+            );
+        }
 
         // Meta row: tags + mode
         let meta = Paragraph::new(vec![Line::from(vec![
@@ -306,6 +325,17 @@ pub async fn run(provider_name: Option<&str>, session_id: Option<&str>) -> Resul
                             continue;
                         }
 
+                        // Saat menunggu izin, hanya y/n yang berlaku.
+                        if let Some((_, reply)) = app.pending_permission.take() {
+                            let allowed = matches!(
+                                key.code,
+                                KeyCode::Char('y') | KeyCode::Char('Y')
+                            );
+                            let _ = reply.send(allowed);
+                            app.status = "thinking...".to_string();
+                            continue;
+                        }
+
                         match key.code {
                             KeyCode::Char('c')
                                 if key.modifiers.contains(KeyModifiers::CONTROL) =>
@@ -390,6 +420,7 @@ pub async fn run(provider_name: Option<&str>, session_id: Option<&str>) -> Resul
                                             current_messages,
                                             &*tool_registry_clone,
                                             Some(tx_clone),
+                                            false,
                                         )
                                         .await
                                         {
@@ -438,6 +469,10 @@ pub async fn run(provider_name: Option<&str>, session_id: Option<&str>) -> Resul
                             app.status = "ready".to_string();
                             app.assistant_partial.clear();
                             app.scroll_back = 0;
+                        }
+                        UiEvent::Permission { command, reply } => {
+                            app.status = "menunggu izin".to_string();
+                            app.pending_permission = Some((command, reply));
                         }
                         UiEvent::Error(s) => {
                             app.status = s;

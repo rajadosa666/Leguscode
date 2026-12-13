@@ -5,8 +5,13 @@ CLI agent coding berbahasa Rust. Satu agent loop, banyak provider LLM.
 ## Fitur
 
 - Agent loop: prompt, LLM, tool, ulangi sampai jawaban final
-- Tool bawaan: `read`, `write`, `edit`, `ls`, `grep` (rekursif)
+- Tool bawaan: `read`, `write`, `edit`, `ls`, `grep` (rekursif), `git`, `bash`
+- `edit` toleran indentasi: tidak perlu menyalin spasi dengan tepat
+- `git` dibatasi pada status/diff/log/show/add/commit/branch/rev-parse
+- `bash` butuh izin: `--allow-shell` di CLI, atau tekan `y` di TUI
 - Path tool dibatasi ke direktori kerja; path absolut dan `..` ditolak
+- Retry otomatis 3x untuk rate limit dan error sementara provider
+- `AGENTS.md` di direktori kerja dibaca sebagai aturan proyek
 - Riwayat percakapan disimpan di SQLite (`legus.db`)
 - TUI interaktif dengan streaming teks
 - Provider: OpenAI-compatible (OpenAI, Groq, OpenRouter, Ollama, NVIDIA, dll.) dan Anthropic
@@ -50,6 +55,9 @@ legus run -p groq "Baca README.md dan ringkas isinya"
 
 # tampilkan teks secara streaming ke stderr
 legus run -p groq --stream "Hitung 1 sampai 10"
+
+# izinkan agent menjalankan perintah shell
+legus run -p groq --allow-shell "jalankan cargo test"
 
 # lanjutkan sesi yang sama
 legus run -p groq --session s1 "Terima kasih"

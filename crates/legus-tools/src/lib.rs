@@ -350,6 +350,60 @@ fn git_tool(args: Value) -> Result<ToolResult> {
     })
 }
 
+/// Pola perintah yang selalu ditolak, bahkan setelah user mengizinkan shell.
+const BASH_BLOCKED: [&str; 7] = [
+    "rm -rf /",
+    "mkfs",
+    "dd if=",
+    ":(){",
+    "shutdown",
+    "reboot",
+    "> /dev/sd",
+];
+
+/// Jalankan perintah shell. Pemeriksaan izin dilakukan di runtime sebelum
+/// fungsi ini dipanggil.
+fn run_bash(args: Value) -> Result<ToolResult> {
+    let command = args
+        .get("command")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow::anyhow!("'command' diperlukan untuk tool bash"))?;
+
+    let lowered = command.to_lowercase();
+    for bad in BASH_BLOCKED {
+        if lowered.contains(bad) {
+            return Err(anyhow::anyhow!(
+                "perintah ditolak karena berbahaya (mengandung '{bad}')"
+            ));
+        }
+    }
+
+    let output = if cfg!(target_os = "windows") {
+        std::process::Command::new("cmd").arg("/C").arg(command).output()
+    } else {
+        std::process::Command::new("sh").arg("-c").arg(command).output()
+    }
+    .map_err(|e| anyhow::anyhow!("Gagal menjalankan perintah: {e}"))?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let mut out = String::new();
+    if !stdout.trim().is_empty() {
+        out.push_str(stdout.trim_end());
+    }
+    if !stderr.trim().is_empty() {
+        if !out.is_empty() {
+            out.push_str("\n--- STDERR ---\n");
+        }
+        out.push_str(stderr.trim_end());
+    }
+
+    Ok(ToolResult {
+        success: output.status.success(),
+        output: if out.is_empty() { "(tidak ada output)".to_string() } else { out },
+    })
+}
+
 pub fn default_tools() -> ToolRegistry {
     let mut registry = ToolRegistry::new();
 
@@ -450,6 +504,21 @@ pub fn default_tools() -> ToolRegistry {
         Box::new(git_tool),
     );
 
+    registry.register(
+        ToolDef {
+            name: "bash".to_string(),
+            description: "Jalankan perintah shell. Butuh izin pengguna; perintah berbahaya selalu ditolak.".to_string(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "command": { "type": "string", "description": "Perintah shell yang dijalankan" }
+                },
+                "required": ["command"]
+            }),
+        },
+        Box::new(run_bash),
+    );
+
     registry
 }
 
@@ -479,6 +548,20 @@ mod tests {
     #[test]
     fn test_replace_fuzzy_returns_none_when_absent() {
         assert!(replace_fuzzy("abc\n", "zzz", "yyy").is_none());
+    }
+
+    #[test]
+    fn test_bash_rejects_blocked_command() {
+        let r = run_bash(serde_json::json!({"command": "rm -rf /"}));
+        assert!(r.is_err());
+        assert!(r.unwrap_err().to_string().contains("berbahaya"));
+    }
+
+    #[test]
+    fn test_bash_runs_plain_command() {
+        let r = run_bash(serde_json::json!({"command": "echo halo"})).unwrap();
+        assert!(r.success);
+        assert!(r.output.contains("halo"));
     }
 
     #[test]

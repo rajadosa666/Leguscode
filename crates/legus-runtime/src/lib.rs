@@ -25,6 +25,11 @@ pub enum UiEvent {
     Messages(Vec<Message>),
     /// Error dari agent (dikirim saat gagal).
     Error(String),
+    /// Minta izin menjalankan perintah shell. TUI membalas lewat `reply`.
+    Permission {
+        command: String,
+        reply: tokio::sync::oneshot::Sender<bool>,
+    },
 }
 
 /// Susun system prompt: instruksi dasar ditambah aturan proyek dari AGENTS.md.
@@ -48,6 +53,10 @@ fn system_prompt() -> String {
 }
 
 /// Eksekusi agent loop dengan streaming events via channel.
+///
+/// `allow_shell` menentukan apakah tool `bash` boleh berjalan tanpa
+/// konfirmasi. Di TUI, izin ditanyakan lewat channel sehingga nilai ini
+/// hanya dipakai saat tidak ada UI.
 pub async fn run_agent(
     prompt: &str,
     provider_name: Option<&str>,
@@ -56,6 +65,7 @@ pub async fn run_agent(
     messages: Vec<Message>,
     tool_registry: &ToolRegistry,
     tx: Option<mpsc::UnboundedSender<UiEvent>>,
+    allow_shell: bool,
 ) -> Result<(String, Vec<Message>)> {
     let provider = provider_name
         .and_then(|n| registry.get(n))
@@ -130,7 +140,46 @@ pub async fn run_agent(
             all_messages.push(assistant_msg);
 
             for tool_call in tool_calls {
-                let result = tool_registry.execute(&tool_call.name, tool_call.arguments.clone());
+                // Gerbang izin untuk tool shell.
+                let denied: Option<String> = if tool_call.name == "bash" {
+                    let command = tool_call
+                        .arguments
+                        .get("command")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+
+                    let approved = if let Some(ref tx) = tx {
+                        let (otx, orx) = tokio::sync::oneshot::channel();
+                        let _ = tx.send(UiEvent::Permission {
+                            command: command.clone(),
+                            reply: otx,
+                        });
+                        orx.await.unwrap_or(false)
+                    } else {
+                        allow_shell
+                    };
+
+                    if approved {
+                        None
+                    } else {
+                        Some(if tx.is_some() {
+                            "Perintah ditolak pengguna.".to_string()
+                        } else {
+                            "Ditolak: tool bash butuh izin. Jalankan dengan --allow-shell untuk mengizinkan.".to_string()
+                        })
+                    }
+                } else {
+                    None
+                };
+
+                let result = match denied {
+                    Some(msg) => Ok(legus_tools::ToolResult {
+                        success: false,
+                        output: msg,
+                    }),
+                    None => tool_registry.execute(&tool_call.name, tool_call.arguments.clone()),
+                };
                 let result_str = match result {
                     Ok(r) => r.output,
                     Err(e) => format!("Error: {e}"),
@@ -244,6 +293,7 @@ mod tests {
             Vec::new(),
             &tools,
             None,
+            false,
         )
         .await
         .unwrap();
@@ -273,6 +323,86 @@ mod tests {
         assert!(prompt.contains("Legus"));
         assert!(prompt.contains("ATURAN PROYEK"));
         assert!(prompt.contains("bahasa Indonesia"));
+    }
+
+    /// Provider yang meminta tool bash sekali, lalu menjawab.
+    struct BashProvider;
+
+    #[async_trait]
+    impl Provider for BashProvider {
+        fn name(&self) -> &str {
+            "bashmock"
+        }
+        async fn chat_complete(
+            &self,
+            messages: &[Message],
+            _t: &[Tool],
+            _d: Option<DeltaFn<'_>>,
+        ) -> Result<Completion> {
+            if let Some(m) = messages.iter().find(|m| m.role == "tool") {
+                return Ok(Completion {
+                    text: Some(m.content.clone()),
+                    tool_calls: None,
+                });
+            }
+            Ok(Completion {
+                text: None,
+                tool_calls: Some(vec![ToolCall {
+                    id: "b1".to_string(),
+                    name: "bash".to_string(),
+                    arguments: serde_json::json!({ "command": "echo dijalankan" }),
+                }]),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_bash_denied_without_permission() {
+        let registry = ProviderRegistry::from_providers(vec![Box::new(BashProvider)]);
+        let config = AppConfig {
+            providers: std::collections::HashMap::new(),
+            default_provider: None,
+            max_iterations: None,
+        };
+        let tools = default_tool_registry();
+        let (text, _) = run_agent(
+            "jalankan",
+            Some("bashmock"),
+            &registry,
+            &config,
+            Vec::new(),
+            &tools,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(text.contains("Ditolak"), "harus ditolak: {text}");
+        assert!(!text.contains("dijalankan"));
+    }
+
+    #[tokio::test]
+    async fn test_bash_allowed_with_flag() {
+        let registry = ProviderRegistry::from_providers(vec![Box::new(BashProvider)]);
+        let config = AppConfig {
+            providers: std::collections::HashMap::new(),
+            default_provider: None,
+            max_iterations: None,
+        };
+        let tools = default_tool_registry();
+        let (text, _) = run_agent(
+            "jalankan",
+            Some("bashmock"),
+            &registry,
+            &config,
+            Vec::new(),
+            &tools,
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(text.contains("dijalankan"), "harus jalan: {text}");
     }
 
     #[tokio::test]
@@ -308,7 +438,7 @@ mod tests {
         };
         let tools = default_tool_registry();
 
-        let err = run_agent("x", Some("loop"), &registry, &config, Vec::new(), &tools, None)
+        let err = run_agent("x", Some("loop"), &registry, &config, Vec::new(), &tools, None, false)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("batas maksimum 3"));

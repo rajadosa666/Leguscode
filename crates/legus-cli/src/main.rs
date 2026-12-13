@@ -35,6 +35,10 @@ enum Commands {
         /// Tampilkan teks secara streaming ke stderr saat respons berjalan
         #[arg(long)]
         stream: bool,
+
+        /// Izinkan agent menjalankan perintah shell tanpa konfirmasi
+        #[arg(long)]
+        allow_shell: bool,
     },
 
     /// Jalankan TUI interaktif
@@ -74,7 +78,7 @@ async fn main() -> Result<()> {
     let tool_registry = default_tool_registry();
 
     match cli.command {
-        Commands::Run { prompt, provider, session, stream } => {
+        Commands::Run { prompt, provider, session, stream, allow_shell } => {
             // Muat pesan dari sesi yang ada
             let sid = session
                 .clone()
@@ -122,6 +126,7 @@ async fn main() -> Result<()> {
                 messages,
                 &tool_registry,
                 tx,
+                allow_shell,
             )
             .await;
 
