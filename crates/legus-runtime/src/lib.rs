@@ -56,7 +56,11 @@ fn expand_mentions(prompt: &str) -> String {
         let rel = rel.trim_end_matches(['.', ',', ';', ':', ')']);
         // Tolak path absolut (termasuk C:\ di Windows) dan traversal.
         let path = std::path::Path::new(rel);
-        if rel.is_empty() || path.is_absolute() || path.components().any(|c| c.as_os_str() == "..") {
+        if rel.is_empty()
+            || path.is_absolute()
+            || path.has_root()
+            || path.components().any(|c| c.as_os_str() == "..")
+        {
             continue;
         }
         if let Ok(content) = std::fs::read_to_string(rel) {

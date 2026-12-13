@@ -27,8 +27,11 @@ type ToolFn = Box<dyn Fn(Value) -> Result<ToolResult> + Send + Sync>;
 fn validate_path(path: &str) -> Result<PathBuf> {
     let p = PathBuf::from(path);
 
-    // Tolak absolute path
-    if p.is_absolute() {
+    // Tolak path absolut. `has_root()` juga menangkap path berakar tanpa
+    // drive seperti "/etc/passwd" dan "\Windows\x" yang di Windows
+    // dianggap relatif oleh is_absolute() tetapi tetap keluar dari
+    // direktori kerja.
+    if p.is_absolute() || p.has_root() {
         return Err(anyhow::anyhow!("Path absolut tidak diizinkan: {path}"));
     }
 
@@ -870,6 +873,17 @@ mod tests {
     fn test_validate_path_rejects_absolute() {
         let result = validate_path("/etc/passwd");
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_validate_path_rejects_rooted_paths() {
+        // Di Windows, "/etc/passwd" tidak dianggap absolut oleh
+        // is_absolute() tetapi tetap berakar ke drive aktif.
+        assert!(validate_path("/etc/passwd").is_err());
+        if cfg!(target_os = "windows") {
+            assert!(validate_path(r"\Windows\system.ini").is_err());
+            assert!(validate_path(r"C:\Windows\system.ini").is_err());
+        }
     }
 
     #[test]
