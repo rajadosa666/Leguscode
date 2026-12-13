@@ -485,6 +485,15 @@ const BASH_BLOCKED: [&str; 11] = [
     "rmdir /s /q c:",
 ];
 
+/// Program shell dan flag yang dipakai platform ini.
+pub fn shell_command() -> (&'static str, &'static str) {
+    if cfg!(target_os = "windows") {
+        ("cmd", "/C")
+    } else {
+        ("sh", "-c")
+    }
+}
+
 /// Jalankan perintah shell. Pemeriksaan izin dilakukan di runtime sebelum
 /// fungsi ini dipanggil.
 fn run_bash(args: Value) -> Result<ToolResult> {
@@ -502,12 +511,12 @@ fn run_bash(args: Value) -> Result<ToolResult> {
         }
     }
 
-    let output = if cfg!(target_os = "windows") {
-        std::process::Command::new("cmd").arg("/C").arg(command).output()
-    } else {
-        std::process::Command::new("sh").arg("-c").arg(command).output()
-    }
-    .map_err(|e| anyhow::anyhow!("Gagal menjalankan perintah: {e}"))?;
+    let (shell, flag) = shell_command();
+    let output = std::process::Command::new(shell)
+        .arg(flag)
+        .arg(command)
+        .output()
+        .map_err(|e| anyhow::anyhow!("Gagal menjalankan perintah: {e}"))?;
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -551,7 +560,9 @@ fn glob_tool(args: Value) -> Result<ToolResult> {
 
     for entry in entries.flatten() {
         let s = entry.to_string_lossy().to_string();
-        if entry.is_dir() || is_skipped_path(&s) {
+        // Direktori ikut dikembalikan: pola seperti `crates/*` memang
+        // menunjuk direktori, dan agent butuh melihat struktur.
+        if is_skipped_path(&s) {
             continue;
         }
         out.push(s);
@@ -800,9 +811,26 @@ mod tests {
     }
 
     #[test]
+    fn test_glob_includes_directories() {
+        let r = glob_tool(serde_json::json!({"pattern": "*"})).unwrap();
+        assert!(r.success);
+        assert!(r.output.contains("src"), "output: {}", r.output);
+    }
+
+    #[test]
     fn test_glob_rejects_bad_pattern() {
         let r = glob_tool(serde_json::json!({"pattern": "["}));
         assert!(r.is_err());
+    }
+
+    #[test]
+    fn test_shell_command_matches_platform() {
+        let (prog, flag) = shell_command();
+        if cfg!(target_os = "windows") {
+            assert_eq!((prog, flag), ("cmd", "/C"));
+        } else {
+            assert_eq!((prog, flag), ("sh", "-c"));
+        }
     }
 
     #[test]

@@ -6,3 +6,6 @@ legus.json
 stream.err
 tui.log
 .legus/
+node_modules/
+npm/platform/*/legus.exe
+npm/platform/*/legus

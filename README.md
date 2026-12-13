@@ -20,6 +20,29 @@ CLI agent coding berbahasa Rust. Satu agent loop, banyak provider LLM.
 - TUI interaktif dengan streaming teks
 - Provider: OpenAI-compatible (OpenAI, Groq, OpenRouter, Ollama, NVIDIA, dll.) dan Anthropic
 
+## Instalasi
+
+### Windows (npm)
+
+```powershell
+npm install -g legus
+legus --help
+```
+
+Tanpa install global: `npx legus --help`.
+
+Butuh Node.js 18 atau lebih baru. Binary untuk Windows x64 dipasang otomatis
+dari paket `legus-win32-x64`.
+
+### Dari sumber (semua platform)
+
+```sh
+cargo install --git https://github.com/rajadosa666/Leguscode --bin legus
+```
+
+Butuh toolchain Rust. Di Windows perlu Visual Studio Build Tools dengan
+workload "Desktop development with C++" karena SQLite dikompilasi dari sumber.
+
 ## Konfigurasi
 
 Buat `legus.json` di direktori kerja:
@@ -97,3 +120,27 @@ cargo test
 ```
 
 Binary ada di `target/release/legus`.
+
+Windows:
+
+```powershell
+cargo build --release --target x86_64-pc-windows-msvc
+.\target\x86_64-pc-windows-msvc\release\legus.exe --help
+```
+
+## Uji manual di Windows
+
+Belum ada build MSVC yang dijalankan dari lingkungan pengembangan utama, jadi
+daftar ini wajib dicoba setelah `legus.exe` tersedia:
+
+1. `legus.exe --help`
+2. `legus.exe run -p groq "Baca README.md"`
+3. `legus.exe run -p groq "cari semua .rs"` — cek `glob` dengan pemisah `\`
+4. `legus.exe run -p groq --allow-shell "dir"` — cek cabang `cmd /C`
+5. `legus.exe run -p groq "git status"`
+6. `legus.exe undo`
+7. `legus.exe tui -p groq` — raw mode, PgUp/PgDn, `/help`
+8. Edit berkas CRLF, pastikan akhir baris tidak berubah jadi LF
+
+CI Windows (`.github/workflows/ci.yml`) menjalankan build dan test otomatis.
+Rilis npm dipicu oleh tag `v*` lewat `.github/workflows/npm-release.yml`.

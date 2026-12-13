@@ -15,6 +15,19 @@ sebelum menjawab pertanyaan tentang isi repositori. Jangan mengarang isi berkas:
 baca dulu dengan tool. Path selalu relatif terhadap direktori kerja. \
 Jawab ringkas dalam bahasa yang dipakai pengguna.";
 
+/// Keterangan platform agar model memakai perintah shell yang benar.
+fn platform_hint() -> String {
+    let (shell, _) = legus_tools::shell_command();
+    let sep = if cfg!(target_os = "windows") { "\\" } else { "/" };
+    format!(
+        "\n\nPlatform: {} (pemisah path '{}', shell '{}'). \
+Pakai perintah yang sesuai platform ini saat memanggil tool bash.",
+        std::env::consts::OS,
+        sep,
+        shell
+    )
+}
+
 /// Event yang dikirim ke TUI selama agent berjalan.
 pub enum UiEvent {
     /// Potongan teks asisten (streaming).
@@ -61,6 +74,7 @@ fn expand_mentions(prompt: &str) -> String {
 /// Susun system prompt: instruksi dasar ditambah aturan proyek dari AGENTS.md.
 fn system_prompt() -> String {
     let mut prompt = SYSTEM_PROMPT.to_string();
+    prompt.push_str(&platform_hint());
     for name in ["AGENTS.md", "AGENT.md"] {
         if let Ok(extra) = std::fs::read_to_string(name) {
             let extra = extra.trim();
@@ -401,6 +415,18 @@ mod tests {
                 }]),
                 usage: None,
             })
+        }
+    }
+
+    #[test]
+    fn test_system_prompt_mentions_platform() {
+        let p = system_prompt();
+        assert!(p.contains("Platform:"));
+        assert!(p.contains(std::env::consts::OS));
+        if cfg!(target_os = "windows") {
+            assert!(p.contains("cmd"));
+        } else {
+            assert!(p.contains("sh"));
         }
     }
 

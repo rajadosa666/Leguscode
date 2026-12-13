@@ -1,0 +1,26 @@
+{
+  "name": "legus",
+  "version": "0.1.0",
+  "description": "CLI coding agent in Rust: agent loop, tools, sessions, TUI, multi-provider LLM",
+  "license": "MIT",
+  "bin": {
+    "legus": "bin/legus.js"
+  },
+  "files": [
+    "bin/legus.js",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "optionalDependencies": {
+    "legus-win32-x64": "0.1.0"
+  },
+  "keywords": [
+    "cli",
+    "agent",
+    "llm",
+    "coding-agent",
+    "rust"
+  ]
+}
