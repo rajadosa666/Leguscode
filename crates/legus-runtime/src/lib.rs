@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use legus_config::AppConfig;
-use legus_provider::{DeltaFn, Message, ProviderRegistry, Tool, ToolFunction};
+use legus_provider::{DeltaFn, Message, ProviderRegistry, Tool, ToolFunction, Usage};
 use legus_tools::ToolRegistry;
 use tokio::sync::mpsc;
 
@@ -25,6 +25,8 @@ pub enum UiEvent {
     Messages(Vec<Message>),
     /// Error dari agent (dikirim saat gagal).
     Error(String),
+    /// Pemakaian token kumulatif sejauh ini.
+    Usage(Usage),
     /// Minta izin menjalankan perintah shell. TUI membalas lewat `reply`.
     Permission {
         command: String,
@@ -66,7 +68,7 @@ pub async fn run_agent(
     tool_registry: &ToolRegistry,
     tx: Option<mpsc::UnboundedSender<UiEvent>>,
     allow_shell: bool,
-) -> Result<(String, Vec<Message>)> {
+) -> Result<(String, Vec<Message>, Usage)> {
     let provider = provider_name
         .and_then(|n| registry.get(n))
         .or_else(|| registry.default(config))
@@ -99,6 +101,8 @@ pub async fn run_agent(
     };
 
     let max_iterations = config.max_iterations();
+    let provider_label = provider.name().to_string();
+    let mut total_usage = Usage::default();
 
     for _ in 0..max_iterations {
         if let Some(ref tx) = tx {
@@ -131,6 +135,19 @@ pub async fn run_agent(
         let completion = provider
             .chat_complete(&all_messages, &tools, on_delta)
             .await?;
+
+        // Akumulasi pemakaian token beserta perkiraan biaya.
+        if let Some(u) = completion.usage {
+            let mut u = u;
+            if let Some(pc) = config.provider(&provider_label) {
+                u.cost_usd = u.prompt_tokens as f64 / 1_000_000.0 * pc.price_in.unwrap_or(0.0)
+                    + u.completion_tokens as f64 / 1_000_000.0 * pc.price_out.unwrap_or(0.0);
+            }
+            total_usage.add(&u);
+            if let Some(ref tx) = tx {
+                let _ = tx.send(UiEvent::Usage(total_usage));
+            }
+        }
 
         // Ada tool call: simpan pesan assistant, eksekusi tool, ulangi.
         if let Some(tool_calls) = &completion.tool_calls {
@@ -201,7 +218,7 @@ pub async fn run_agent(
         // Tidak ada tool call: ini jawaban final.
         if let Some(text) = &completion.text {
             all_messages.push(Message::assistant(text));
-            return Ok((text.clone(), all_messages));
+            return Ok((text.clone(), all_messages, total_usage));
         }
 
         break;
@@ -254,6 +271,7 @@ mod tests {
                         name: "ls".to_string(),
                         arguments: serde_json::json!({ "path": "." }),
                     }]),
+                    usage: None,
                 });
             }
             // Panggilan kedua harus membawa hasil tool dari panggilan pertama.
@@ -268,6 +286,7 @@ mod tests {
             Ok(Completion {
                 text: Some(text),
                 tool_calls: None,
+                usage: None,
             })
         }
     }
@@ -285,7 +304,7 @@ mod tests {
         };
         let tools = default_tool_registry();
 
-        let (text, all) = run_agent(
+        let (text, all, _usage) = run_agent(
             "apa isi direktori?",
             Some("mock"),
             &registry,
@@ -343,6 +362,7 @@ mod tests {
                 return Ok(Completion {
                     text: Some(m.content.clone()),
                     tool_calls: None,
+                    usage: None,
                 });
             }
             Ok(Completion {
@@ -352,6 +372,7 @@ mod tests {
                     name: "bash".to_string(),
                     arguments: serde_json::json!({ "command": "echo dijalankan" }),
                 }]),
+                usage: None,
             })
         }
     }
@@ -365,7 +386,7 @@ mod tests {
             max_iterations: None,
         };
         let tools = default_tool_registry();
-        let (text, _) = run_agent(
+        let (text, _, _usage) = run_agent(
             "jalankan",
             Some("bashmock"),
             &registry,
@@ -390,7 +411,7 @@ mod tests {
             max_iterations: None,
         };
         let tools = default_tool_registry();
-        let (text, _) = run_agent(
+        let (text, _, _usage) = run_agent(
             "jalankan",
             Some("bashmock"),
             &registry,
@@ -426,6 +447,7 @@ mod tests {
                         name: "ls".to_string(),
                         arguments: Value::Null,
                     }]),
+                    usage: None,
                 })
             }
         }

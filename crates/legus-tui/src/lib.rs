@@ -35,6 +35,8 @@ struct App {
     assistant_partial: String,
     /// Berapa baris digulir ke atas dari dasar. 0 berarti mengikuti pesan terbaru.
     scroll_back: u16,
+    /// Pemakaian token kumulatif untuk ditampilkan di status bar.
+    usage: legus_provider::Usage,
     /// Permintaan izin yang menunggu jawaban user: (perintah, kanal balasan).
     pending_permission: Option<(String, tokio::sync::oneshot::Sender<bool>)>,
     agent_running: bool,
@@ -51,6 +53,7 @@ impl App {
             status: "ready".to_string(),
             assistant_partial: String::new(),
             scroll_back: 0,
+            usage: legus_provider::Usage::default(),
             pending_permission: None,
             agent_running: false,
         }
@@ -266,7 +269,8 @@ fn render(
             Span::raw(format!(" ~/{}  ", app.session_id)),
             Span::styled(
                 format!(
-                    " connected to Legus • v2.4.104  •  {} ",
+                    " {} tok • {} ",
+                    app.usage.total(),
                     app.status
                 ),
                 Style::default().fg(Color::Gray).add_modifier(Modifier::DIM),
@@ -424,7 +428,7 @@ pub async fn run(provider_name: Option<&str>, session_id: Option<&str>) -> Resul
                                         )
                                         .await
                                         {
-                                            Ok((_, all_messages)) => {
+                                            Ok((_, all_messages, _)) => {
                                                 // Buang system prompt dan prompt user
                                                 // yang sudah disimpan/ditampilkan,
                                                 // sisakan hanya balasan baru.
@@ -469,6 +473,9 @@ pub async fn run(provider_name: Option<&str>, session_id: Option<&str>) -> Resul
                             app.status = "ready".to_string();
                             app.assistant_partial.clear();
                             app.scroll_back = 0;
+                        }
+                        UiEvent::Usage(u) => {
+                            app.usage = u;
                         }
                         UiEvent::Permission { command, reply } => {
                             app.status = "menunggu izin".to_string();

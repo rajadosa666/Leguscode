@@ -22,6 +22,12 @@ pub struct ProviderConfig {
     /// Batas waktu satu permintaan HTTP dalam detik. Default 60.
     #[serde(default)]
     pub timeout_secs: Option<u64>,
+    /// Harga token masuk dalam USD per 1 juta token. Opsional.
+    #[serde(default)]
+    pub price_in: Option<f64>,
+    /// Harga token keluar dalam USD per 1 juta token. Opsional.
+    #[serde(default)]
+    pub price_out: Option<f64>,
 }
 
 impl ProviderConfig {
@@ -108,6 +114,8 @@ mod tests {
                 api_key: Some("ollama".to_string()),
                 model: "qwen2.5:7b".to_string(),
                 timeout_secs: None,
+                price_in: None,
+                price_out: None,
             },
         );
         providers.insert(
@@ -118,6 +126,8 @@ mod tests {
                 api_key: Some("sk-...".to_string()),
                 model: "gpt-4o-mini".to_string(),
                 timeout_secs: None,
+                price_in: None,
+                price_out: None,
             },
         );
 
@@ -151,6 +161,8 @@ mod tests {
                 api_key: None,
                 model: "test-model".to_string(),
                 timeout_secs: None,
+                price_in: None,
+                price_out: None,
             },
         );
         let config = AppConfig {

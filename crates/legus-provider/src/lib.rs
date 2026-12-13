@@ -71,11 +71,33 @@ impl Message {
     }
 }
 
+/// Pemakaian token untuk satu panggilan, beserta perkiraan biaya.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct Usage {
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    /// Perkiraan biaya dalam USD, 0 bila harga tidak dikonfigurasi.
+    pub cost_usd: f64,
+}
+
+impl Usage {
+    pub fn total(&self) -> u64 {
+        self.prompt_tokens + self.completion_tokens
+    }
+
+    pub fn add(&mut self, other: &Usage) {
+        self.prompt_tokens += other.prompt_tokens;
+        self.completion_tokens += other.completion_tokens;
+        self.cost_usd += other.cost_usd;
+    }
+}
+
 /// Hasil completion dari provider LLM.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Completion {
     pub text: Option<String>,
     pub tool_calls: Option<Vec<ToolCall>>,
+    pub usage: Option<Usage>,
 }
 
 /// Pemanggilan tool yang diminta oleh model.
@@ -252,6 +274,11 @@ impl OpenAICompatibleProvider {
             body.as_object_mut()
                 .unwrap()
                 .insert("stream".to_string(), Value::Bool(true));
+            // Minta blok usage di akhir stream.
+            body.as_object_mut().unwrap().insert(
+                "stream_options".to_string(),
+                serde_json::json!({ "include_usage": true }),
+            );
         }
         Ok(body)
     }
@@ -305,6 +332,7 @@ impl OpenAICompatibleProvider {
         let mut tool_accs: std::collections::BTreeMap<u64, ToolAcc> =
             std::collections::BTreeMap::new();
         let mut buf = String::new();
+        let mut usage: Option<Usage> = None;
         let mut stream = resp.bytes_stream();
 
         while let Some(chunk) = stream.next().await {
@@ -316,6 +344,17 @@ impl OpenAICompatibleProvider {
                 let line = buf[..pos].trim_end_matches('\r').to_string();
                 buf.drain(..=pos);
                 let Some(v) = sse_json(&line) else { continue };
+
+                if let Some(u) = v.get("usage").filter(|u| !u.is_null()) {
+                    usage = Some(Usage {
+                        prompt_tokens: u.get("prompt_tokens").and_then(|x| x.as_u64()).unwrap_or(0),
+                        completion_tokens: u
+                            .get("completion_tokens")
+                            .and_then(|x| x.as_u64())
+                            .unwrap_or(0),
+                        cost_usd: 0.0,
+                    });
+                }
 
                 let delta = v
                     .get("choices")
@@ -366,6 +405,7 @@ impl OpenAICompatibleProvider {
         Ok(Completion {
             text: if text.is_empty() { None } else { Some(text) },
             tool_calls: if tool_calls.is_empty() { None } else { Some(tool_calls) },
+            usage,
         })
     }
 
@@ -399,9 +439,19 @@ impl OpenAICompatibleProvider {
             })
             .filter(|v: &Vec<ToolCall>| !v.is_empty());
 
+        let usage = value.get("usage").map(|u| Usage {
+            prompt_tokens: u.get("prompt_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
+            completion_tokens: u
+                .get("completion_tokens")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0),
+            cost_usd: 0.0,
+        });
+
         Ok(Completion {
             text: content,
             tool_calls,
+            usage,
         })
     }
 }
@@ -633,9 +683,16 @@ impl AnthropicProvider {
             }
         }
 
+        let usage = value.get("usage").map(|u| Usage {
+            prompt_tokens: u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
+            completion_tokens: u.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
+            cost_usd: 0.0,
+        });
+
         Ok(Completion {
             text: if text.is_empty() { None } else { Some(text) },
             tool_calls: if calls.is_empty() { None } else { Some(calls) },
+            usage,
         })
     }
 }
@@ -744,6 +801,8 @@ mod tests {
             api_key: Some("k".to_string()),
             model: "claude".to_string(),
             timeout_secs: None,
+            price_in: None,
+            price_out: None,
         };
         let p = AnthropicProvider::new(&cfg, "anthropic").unwrap();
         let msgs = vec![

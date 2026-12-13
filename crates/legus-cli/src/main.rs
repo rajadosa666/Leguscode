@@ -151,7 +151,7 @@ async fn main() -> Result<()> {
                 let _ = handle.await;
             }
 
-            let (result, all_messages) = run_result?;
+            let (result, all_messages, usage) = run_result?;
 
             // Simpan pesan baru. System prompt dibuang dulu agar index
             // existing_count tetap sejajar, dan tidak menumpuk di database.
@@ -164,6 +164,24 @@ async fn main() -> Result<()> {
             }
 
             println!("{}", result);
+            if usage.total() > 0 {
+                if usage.cost_usd > 0.0 {
+                    eprintln!(
+                        "[token: {} masuk, {} keluar, {} total, ~${:.6}]",
+                        usage.prompt_tokens,
+                        usage.completion_tokens,
+                        usage.total(),
+                        usage.cost_usd
+                    );
+                } else {
+                    eprintln!(
+                        "[token: {} masuk, {} keluar, {} total]",
+                        usage.prompt_tokens,
+                        usage.completion_tokens,
+                        usage.total()
+                    );
+                }
+            }
             Ok(())
         }
         Commands::Tui { provider, session, continue_last } => {
