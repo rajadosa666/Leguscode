@@ -341,10 +341,10 @@ pub async fn run(provider_name: Option<&str>, session_id: Option<&str>) -> Resul
                                                         .collect(),
                                                 ));
                                             }
-                                            Err(_) => {
-                                                let _ = tx_done.send(UiEvent::Status(
-                                                    "error".to_string(),
-                                                ));
+                                            Err(e) => {
+                                                let _ = tx_done.send(UiEvent::Error(format!(
+                                                    "Agent error: {e}"
+                                                )));
                                             }
                                         }
                                     });
@@ -376,6 +376,11 @@ pub async fn run(provider_name: Option<&str>, session_id: Option<&str>) -> Resul
                             }
                             app.agent_running = false;
                             app.status = "ready".to_string();
+                            app.assistant_partial.clear();
+                        }
+                        UiEvent::Error(s) => {
+                            app.status = s;
+                            app.agent_running = false;
                             app.assistant_partial.clear();
                         }
                     }

@@ -145,10 +145,10 @@ impl Provider for OpenAICompatibleProvider {
 
     async fn chat_complete(
         &self,
-        _messages: &[Message],
-        _tools: &[Tool],
+        messages: &[Message],
+        tools: &[Tool],
     ) -> Result<Completion> {
-        let msgs: Vec<Value> = _messages
+        let msgs: Vec<Value> = messages
             .iter()
             .map(|m| {
                 serde_json::json!({
@@ -158,15 +158,22 @@ impl Provider for OpenAICompatibleProvider {
             })
             .collect();
 
-        let body = serde_json::json!({
+        let mut body = serde_json::json!({
             "model": self.model,
             "messages": msgs,
             "temperature": 0.7,
         });
 
-        // Catatan: tools tidak dikirim dalam request untuk kompatibilitas maksimal
-        // dengan provider OpenAI-compatible yang mungkin tidak mendukung tool calling.
-        // Dukungan tool calling akan ditambahkan kembali di fase selanjutnya.
+        if !tools.is_empty() {
+            body.as_object_mut().unwrap().insert(
+                "tools".to_string(),
+                serde_json::to_value(tools).context("Gagal serialisasi tools")?,
+            );
+            body.as_object_mut().unwrap().insert(
+                "tool_choice".to_string(),
+                Value::String("auto".to_string()),
+            );
+        }
 
         let value = self.post_chat(body).await?;
         let choices = value

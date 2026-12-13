@@ -19,6 +19,8 @@ pub enum UiEvent {
     Status(String),
     /// Pesan baru dari agent (dikirim saat selesai).
     Messages(Vec<Message>),
+    /// Error dari agent (dikirim saat gagal).
+    Error(String),
 }
 
 /// Eksekusi agent loop dengan streaming events via channel.

@@ -114,36 +114,50 @@ impl SessionStore {
         }
         Ok(messages)
     }
+}
 
-    /// Daftar semua sesi yang ada.
-    pub fn list_sessions(&self) -> Result<Vec<(String, String)>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, updated_at FROM sessions ORDER BY updated_at DESC",
-        )?;
-        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
-        let mut sessions = Vec::new();
-        for row in rows {
-            sessions.push(row?);
-        }
-        Ok(sessions)
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn temp_db_path() -> PathBuf {
+        PathBuf::from(format!(
+            "legus_test_{}.db",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
     }
 
-    /// Hapus semua pesan dari sesi (tetap pertahankan sesi).
-    pub fn clear_messages(&mut self, session_id: &str) -> Result<()> {
-        self.conn.execute(
-            "DELETE FROM messages WHERE session_id = ?1",
-            params![session_id],
-        )?;
-        Ok(())
+    #[test]
+    fn test_open_and_ensure_session() {
+        let path = temp_db_path();
+        let mut store = SessionStore::open(&path).unwrap();
+        store.ensure_session("sesi-1").unwrap();
+        assert!(store.get_messages("sesi-1").unwrap().is_empty());
+        let _ = std::fs::remove_file(&path);
     }
 
-    /// Hapus sesi dan semua pesannya.
-    pub fn delete_session(&mut self, session_id: &str) -> Result<()> {
-        self.conn.execute(
-            "DELETE FROM sessions WHERE id = ?1",
-            params![session_id],
-        )?;
-        Ok(())
+    #[test]
+    fn test_add_and_get_messages() {
+        let path = temp_db_path();
+        let mut store = SessionStore::open(&path).unwrap();
+        store.ensure_session("sesi-2").unwrap();
+        store
+            .add_message("sesi-2", "user", "halo")
+            .unwrap();
+        store
+            .add_message("sesi-2", "assistant", "hai juga")
+            .unwrap();
+        let msgs = store.get_messages("sesi-2").unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].role, "user");
+        assert_eq!(msgs[0].content, "halo");
+        assert_eq!(msgs[1].role, "assistant");
+        assert_eq!(msgs[1].content, "hai juga");
+        let _ = std::fs::remove_file(&path);
     }
 }
 

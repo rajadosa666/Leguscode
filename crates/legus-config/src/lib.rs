@@ -17,7 +17,6 @@ pub struct ProviderConfig {
     pub base_url: Option<String>,
     pub api_key: Option<String>,
     pub model: String,
-    pub default_headers: Option<HashMap<String, String>>,
 }
 
 /// Konfigurasi keseluruhan Legus, dibaca dari berkas JSON dan/atau environment variable.
@@ -64,11 +63,79 @@ impl AppConfig {
             .as_deref()
             .or_else(|| self.providers.keys().next().map(|s| s.as_str()))
     }
+}
 
-    /// Dapatkan model default untuk provider tertentu.
-    pub fn default_model_for(&self, provider_name: &str) -> Option<&str> {
-        self.default_model
-            .as_deref()
-            .or_else(|| Some(self.provider(provider_name)?.model.as_str()))
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_default_config_when_no_file() {
+        // Tidak ada legus.json di direktori test, harus mengembalikan default
+        let config = AppConfig::load().unwrap();
+        assert!(config.providers.is_empty());
+        assert_eq!(config.default_provider_name(), None);
+    }
+
+    #[test]
+    fn test_default_provider_name_with_providers() {
+        let mut providers = HashMap::new();
+        providers.insert(
+            "ollama".to_string(),
+            ProviderConfig {
+                r#type: ProviderType::OpenAICompatible,
+                base_url: Some("http://localhost:11434/v1".to_string()),
+                api_key: Some("ollama".to_string()),
+                model: "qwen2.5:7b".to_string(),
+            },
+        );
+        providers.insert(
+            "openai".to_string(),
+            ProviderConfig {
+                r#type: ProviderType::OpenAICompatible,
+                base_url: Some("https://api.openai.com/v1".to_string()),
+                api_key: Some("sk-...".to_string()),
+                model: "gpt-4o-mini".to_string(),
+            },
+        );
+
+        let config = AppConfig {
+            providers,
+            default_provider: Some("ollama".to_string()),
+            default_model: None,
+        };
+
+        assert_eq!(config.default_provider_name(), Some("ollama"));
+
+        // Tanpa default_provider, harus return salah satu provider yang ada
+        let config_no_default = AppConfig {
+            providers: config.providers.clone(),
+            default_provider: None,
+            default_model: None,
+        };
+        let first = config_no_default.default_provider_name();
+        assert!(first.is_some());
+        assert!(config.providers.keys().any(|k| k == first.unwrap()));
+    }
+
+    #[test]
+    fn test_provider_lookup() {
+        let mut providers = HashMap::new();
+        providers.insert(
+            "test".to_string(),
+            ProviderConfig {
+                r#type: ProviderType::OpenAICompatible,
+                base_url: None,
+                api_key: None,
+                model: "test-model".to_string(),
+            },
+        );
+        let config = AppConfig {
+            providers,
+            default_provider: None,
+            default_model: None,
+        };
+        assert!(config.provider("test").is_some());
+        assert!(config.provider("nonexistent").is_none());
     }
 }

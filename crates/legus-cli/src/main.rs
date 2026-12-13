@@ -43,13 +43,6 @@ enum Commands {
         #[arg(long)]
         session: Option<String>,
     },
-
-    /// Jalankan server HTTP (placeholder)
-    Serve {
-        /// Port server
-        #[arg(long, default_value = "3000")]
-        port: u16,
-    },
 }
 
 #[tokio::main]
@@ -107,10 +100,6 @@ async fn main() -> Result<()> {
         }
         Commands::Tui { provider, session } => {
             legus_tui::run(provider.as_deref(), session.as_deref()).await
-        }
-        Commands::Serve { port } => {
-            println!("Server HTTP belum diimplementasi dalam MVP ini. Port: {}", port);
-            Ok(())
         }
     }
 }
