@@ -45,3 +45,20 @@ jobs:
         run: npm publish --access public
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
+      # npm dapat menahan paket baru di staged review: registry hanya berisi
+      # versi placeholder 0.0.0-stage sampai maintainer menyetujui dengan 2FA.
+      # Langkah ini mencegah CI melapor hijau padahal paket belum bisa dipasang.
+      - name: Verifikasi paket benar-benar live
+        shell: pwsh
+        run: |
+          $version = (Get-Content npm/package.json | ConvertFrom-Json).version
+          $registry = Invoke-RestMethod "https://registry.npmjs.org/leguscode"
+          $published = $registry.versions.PSObject.Properties.Name
+          if ($published -notcontains $version) {
+            Write-Host "Versi terdaftar : $($published -join ', ')"
+            Write-Host "Dist-tag latest : $($registry.'dist-tags'.latest)"
+            Write-Error "leguscode@$version belum live. Paket tertahan staged review; setujui di https://www.npmjs.com/ lalu jalankan ulang."
+          }
+          Write-Host "leguscode@$version sudah live di registry."
+
