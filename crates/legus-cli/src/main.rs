@@ -75,7 +75,12 @@ async fn main() -> Result<()> {
             let existing = session_store.get_messages(sid.as_str())?;
             let messages: Vec<Message> = existing
                 .into_iter()
-                .map(|m| Message { role: m.role, content: m.content })
+                .map(|m| match m.role.as_str() {
+                    "tool" => Message::tool("", &m.content),
+                    "user" => Message::user(&m.content),
+                    "assistant" => Message::assistant(&m.content),
+                    _ => Message::system(&m.content),
+                })
                 .collect();
 
             let existing_count = messages.len();

@@ -107,9 +107,16 @@ pub async fn run_agent(
 
         // Jika ada tool call, eksekusi dan lanjutkan loop
         if let Some(tool_calls) = &completion.tool_calls {
+            // Pesan assistant harus membawa tool_calls agar provider dapat
+            // mencocokkan hasil tool pada iterasi berikutnya.
+            let mut assistant_msg = Message::assistant(
+                completion.text.as_deref().unwrap_or_default(),
+            );
+            assistant_msg.tool_calls = Some(tool_calls.clone());
+            all_messages.push(assistant_msg);
+
             if let Some(text) = &completion.text {
                 if !text.is_empty() {
-                    all_messages.push(Message::assistant(text));
                     if let Some(ref tx) = tx {
                         let _ = tx.send(UiEvent::AssistantText(text.clone()));
                     }
@@ -133,7 +140,6 @@ pub async fn run_agent(
                 }
             }
 
-            all_messages.push(Message::assistant(""));
             continue;
         }
 

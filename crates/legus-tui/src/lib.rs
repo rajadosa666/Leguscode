@@ -313,9 +313,14 @@ pub async fn run(provider_name: Option<&str>, session_id: Option<&str>) -> Resul
                                     let current_messages: Vec<Message> = app
                                         .messages
                                         .iter()
-                                        .map(|(role, content)| Message {
-                                            role: role.clone(),
-                                            content: content.clone(),
+                                        .map(|(role, content)| match role.as_str() {
+                                            "tool" => Message::tool("", content),
+                                            _ => Message {
+                                                role: role.clone(),
+                                                content: content.clone(),
+                                                tool_call_id: None,
+                                                tool_calls: None,
+                                            },
                                         })
                                         .collect();
 

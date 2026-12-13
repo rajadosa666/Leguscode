@@ -1,4 +1,5 @@
 /target/
 .legus.db
 legus.db
+legus_test_*.db
 legus.json

@@ -12,6 +12,13 @@ use legus_config::{ProviderConfig, ProviderType};
 pub struct Message {
     pub role: String,
     pub content: String,
+    /// Diisi untuk pesan dengan role "tool" agar provider dapat
+    /// mencocokkan hasil tool dengan pemanggilannya.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub tool_call_id: Option<String>,
+    /// Diisi pada pesan assistant yang meminta tool call.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub tool_calls: Option<Vec<ToolCall>>,
 }
 
 impl Message {
@@ -19,6 +26,8 @@ impl Message {
         Self {
             role: "user".to_string(),
             content: content.to_string(),
+            tool_call_id: None,
+            tool_calls: None,
         }
     }
 
@@ -26,6 +35,8 @@ impl Message {
         Self {
             role: "system".to_string(),
             content: content.to_string(),
+            tool_call_id: None,
+            tool_calls: None,
         }
     }
 
@@ -33,13 +44,17 @@ impl Message {
         Self {
             role: "assistant".to_string(),
             content: content.to_string(),
+            tool_call_id: None,
+            tool_calls: None,
         }
     }
 
     pub fn tool(tool_call_id: &str, content: &str) -> Self {
         Self {
             role: "tool".to_string(),
-            content: format!("[{}] {}", tool_call_id, content),
+            content: content.to_string(),
+            tool_call_id: Some(tool_call_id.to_string()),
+            tool_calls: None,
         }
     }
 }
@@ -52,11 +67,52 @@ pub struct Completion {
 }
 
 /// Pemanggilan tool yang diminta oleh model.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct ToolCall {
     pub id: String,
     pub name: String,
+    /// Argumen sudah diparse menjadi objek JSON agar tool handler bisa membacanya.
     pub arguments: Value,
+}
+
+impl Serialize for ToolCall {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        // Format wire OpenAI: arguments harus berupa string JSON.
+        let args = if self.arguments.is_string() {
+            self.arguments.as_str().unwrap_or("{}").to_string()
+        } else {
+            self.arguments.to_string()
+        };
+        let mut st = s.serialize_struct("ToolCall", 3)?;
+        st.serialize_field("id", &self.id)?;
+        st.serialize_field("type", "function")?;
+        st.serialize_field(
+            "function",
+            &serde_json::json!({ "name": self.name, "arguments": args }),
+        )?;
+        st.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for ToolCall {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = Value::deserialize(d)?;
+        let id = v.get("id").and_then(|x| x.as_str()).unwrap_or_default().to_string();
+        let func = v.get("function");
+        let name = func
+            .and_then(|f| f.get("name"))
+            .and_then(|x| x.as_str())
+            .unwrap_or_default()
+            .to_string();
+        // arguments datang sebagai string JSON; parse agar menjadi objek.
+        let raw = func.and_then(|f| f.get("arguments")).cloned().unwrap_or(Value::Null);
+        let arguments = match raw {
+            Value::String(s) => serde_json::from_str(&s).unwrap_or(Value::String(s)),
+            other => other,
+        };
+        Ok(ToolCall { id, name, arguments })
+    }
 }
 
 /// Definisi tool yang diketahui model (format OpenAI/Groq).
@@ -158,10 +214,22 @@ impl Provider for OpenAICompatibleProvider {
         let msgs: Vec<Value> = messages
             .iter()
             .map(|m| {
-                serde_json::json!({
+                let mut obj = serde_json::json!({
                     "role": m.role,
                     "content": m.content,
-                })
+                });
+                if let Some(ref id) = m.tool_call_id {
+                    obj.as_object_mut()
+                        .unwrap()
+                        .insert("tool_call_id".to_string(), Value::String(id.clone()));
+                }
+                if let Some(ref calls) = m.tool_calls {
+                    obj.as_object_mut().unwrap().insert(
+                        "tool_calls".to_string(),
+                        serde_json::to_value(calls).unwrap_or(Value::Null),
+                    );
+                }
+                obj
             })
             .collect();
 
@@ -195,16 +263,15 @@ impl Provider for OpenAICompatibleProvider {
 
             let text = message.get("content").and_then(|c| c.as_str()).map(|s| s.to_string());
 
-            let tool_calls = message.get("tool_calls").and_then(|tc| tc.as_array()).map(|arr| {
-                arr.iter()
-                    .filter_map(|tc| {
-                        let id = tc.get("id")?.as_str()?.to_string();
-                        let name = tc.get("function")?.get("name")?.as_str()?.to_string();
-                        let arguments = tc.get("function")?.get("arguments").cloned()?;
-                        Some(ToolCall { id, name, arguments })
-                    })
-                    .collect()
-            });
+            let tool_calls: Option<Vec<ToolCall>> = message
+                .get("tool_calls")
+                .and_then(|tc| tc.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|tc| serde_json::from_value::<ToolCall>(tc.clone()).ok())
+                        .collect()
+                })
+                .filter(|v: &Vec<ToolCall>| !v.is_empty());
 
             Ok(Completion { text, tool_calls })
         } else {
