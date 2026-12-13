@@ -56,6 +56,11 @@ legus run -p groq --session s1 "Terima kasih"
 
 # TUI interaktif
 legus tui -p groq
+#   ketik prompt, Enter untuk kirim
+#   PgUp/PgDn  gulir riwayat
+#   Home       ke pesan paling awal
+#   End        kembali ke pesan terbaru
+#   Esc        keluar
 
 # kelola sesi
 legus sessions

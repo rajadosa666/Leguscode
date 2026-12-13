@@ -33,6 +33,8 @@ struct App {
     session_id: String,
     status: String,
     assistant_partial: String,
+    /// Berapa baris digulir ke atas dari dasar. 0 berarti mengikuti pesan terbaru.
+    scroll_back: u16,
     agent_running: bool,
 }
 
@@ -46,6 +48,7 @@ impl App {
             session_id: session_id.to_string(),
             status: "ready".to_string(),
             assistant_partial: String::new(),
+            scroll_back: 0,
             agent_running: false,
         }
     }
@@ -93,6 +96,13 @@ fn new_messages_since(all: Vec<Message>, existing_count: usize) -> Vec<Message> 
         .skip(existing_count)
         .skip(1)
         .collect()
+}
+
+/// Baris awal yang harus dirender agar `back` baris ke atas terlihat.
+fn scroll_offset(line_count: usize, view_h: usize, back: u16) -> u16 {
+    let max_scroll = line_count.saturating_sub(view_h);
+    let back = (back as usize).min(max_scroll);
+    (max_scroll - back) as u16
 }
 
 /// Render seluruh layar TUI.
@@ -171,7 +181,7 @@ fn render(
         let inner_w = chunks[1].width.saturating_sub(2);
         let inner_h = chunks[1].height.saturating_sub(2) as usize;
         let line_count = messages.line_count(inner_w);
-        let scroll = line_count.saturating_sub(inner_h) as u16;
+        let scroll = scroll_offset(line_count, inner_h, app.scroll_back);
         f.render_widget(messages.scroll((scroll, 0)), chunks[1]);
 
         // Input bar
@@ -220,7 +230,7 @@ fn render(
         let shortcuts = Paragraph::new(vec![Line::from(vec![
             Span::raw("/commands  "),
             Span::styled(
-                "↑ history",
+                "PgUp/PgDn scroll",
                 Style::default().fg(Color::Gray).add_modifier(Modifier::DIM),
             ),
             Span::raw("  "),
@@ -314,6 +324,18 @@ pub async fn run(provider_name: Option<&str>, session_id: Option<&str>) -> Resul
                             KeyCode::Right => {
                                 app.move_right();
                             }
+                            KeyCode::PageUp => {
+                                app.scroll_back = app.scroll_back.saturating_add(10);
+                            }
+                            KeyCode::PageDown => {
+                                app.scroll_back = app.scroll_back.saturating_sub(10);
+                            }
+                            KeyCode::Home => {
+                                app.scroll_back = u16::MAX;
+                            }
+                            KeyCode::End => {
+                                app.scroll_back = 0;
+                            }
                             KeyCode::Enter => {
                                 let prompt = app.input.trim().to_string();
                                 if !prompt.is_empty() && !app.agent_running {
@@ -331,6 +353,7 @@ pub async fn run(provider_name: Option<&str>, session_id: Option<&str>) -> Resul
                                     app.agent_running = true;
                                     app.status = "thinking...".to_string();
                                     app.assistant_partial.clear();
+                                    app.scroll_back = 0;
 
                                     let tx_clone = tx.clone();
                                     let prompt_clone = prompt.clone();
@@ -414,6 +437,7 @@ pub async fn run(provider_name: Option<&str>, session_id: Option<&str>) -> Resul
                             app.agent_running = false;
                             app.status = "ready".to_string();
                             app.assistant_partial.clear();
+                            app.scroll_back = 0;
                         }
                         UiEvent::Error(s) => {
                             app.status = s;
@@ -491,5 +515,29 @@ mod tests {
         let out = new_messages_since(all, 0);
         let roles: Vec<&str> = out.iter().map(|m| m.role.as_str()).collect();
         assert_eq!(roles, vec!["tool", "assistant"]);
+    }
+
+    #[test]
+    fn test_scroll_offset_follows_bottom_by_default() {
+        // back = 0 berarti menampilkan bagian paling bawah.
+        assert_eq!(scroll_offset(100, 20, 0), 80);
+    }
+
+    #[test]
+    fn test_scroll_offset_moves_up() {
+        assert_eq!(scroll_offset(100, 20, 5), 75);
+    }
+
+    #[test]
+    fn test_scroll_offset_clamps_at_top() {
+        // back melebihi isi tidak boleh menghasilkan offset negatif.
+        assert_eq!(scroll_offset(100, 20, u16::MAX), 0);
+    }
+
+    #[test]
+    fn test_scroll_offset_short_content() {
+        // Konten lebih pendek dari layar: tidak ada gulir.
+        assert_eq!(scroll_offset(5, 20, 0), 0);
+        assert_eq!(scroll_offset(5, 20, 10), 0);
     }
 }
