@@ -8,13 +8,17 @@
   },
   "files": [
     "bin/legus.js",
+    "legus.exe",
     "README.md"
+  ],
+  "os": [
+    "win32"
+  ],
+  "cpu": [
+    "x64"
   ],
   "engines": {
     "node": ">=18"
-  },
-  "optionalDependencies": {
-    "leguscode-win32-x64": "0.1.0"
   },
   "keywords": [
     "cli",

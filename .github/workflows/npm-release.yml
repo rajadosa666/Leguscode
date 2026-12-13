@@ -1,8 +1,7 @@
 name: Rilis npm Windows
 
-# Dipicu oleh tag v*, misal v0.1.0. Urutan publikasi penting:
-# paket platform dulu, launcher setelahnya, karena launcher menyatakan
-# paket platform sebagai optionalDependency.
+# Dipicu oleh tag v*, misal v0.1.0.
+# Satu paket saja: binary legus.exe dibundel di dalam paket npm.
 on:
   push:
     tags:
@@ -35,19 +34,13 @@ jobs:
         env:
           RUSTFLAGS: -C target-feature=+crt-static
 
-      - name: Salin binary ke paket platform
-        run: Copy-Item target/x86_64-pc-windows-msvc/release/legus.exe npm/platform/legus-win32-x64/legus.exe
+      - name: Salin binary ke paket npm
+        run: Copy-Item target/x86_64-pc-windows-msvc/release/legus.exe npm/legus.exe
 
       - name: Samakan versi npm dengan tag
         run: node scripts/set-npm-version.mjs "${{ github.ref_name }}"
 
-      - name: Publish legus-win32-x64
-        working-directory: npm/platform/legus-win32-x64
-        run: npm publish --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-
-      - name: Publish legus (launcher)
+      - name: Publish leguscode
         working-directory: npm
         run: npm publish --access public
         env:

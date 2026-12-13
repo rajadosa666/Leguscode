@@ -1,29 +1,47 @@
 #!/usr/bin/env node
 "use strict";
 
-// Shim tipis: cari binary sesuai platform lalu jalankan dengan stdio penuh
-// agar TUI, warna, dan Ctrl+C bekerja seperti memanggil binary langsung.
+// Shim tipis: temukan binary legus lalu jalankan dengan stdio penuh agar TUI,
+// warna, dan Ctrl+C bekerja seperti memanggil binary langsung.
+//
+// Binary Windows dibundel langsung di paket ini (legus.exe). Bentuk paket per
+// platform terpisah ditunda sampai npm menerima nama tambahan.
 
 const { spawnSync } = require("node:child_process");
+const path = require("node:path");
 
 const exe = process.platform === "win32" ? "legus.exe" : "legus";
-const pkg = `leguscode-${process.platform}-${process.arch}`;
 
 function findBinary() {
-  if (process.env.LEGUS_BINARY) return process.env.LEGUS_BINARY;
-  try {
-    return require.resolve(`${pkg}/${exe}`);
-  } catch {
-    return null;
+  const candidates = [
+    process.env.LEGUS_BINARY,
+    path.join(__dirname, "..", exe),
+    // Bentuk lama: paket platform terpisah.
+    (() => {
+      try {
+        return require.resolve(`leguscode-${process.platform}-${process.arch}/${exe}`);
+      } catch {
+        return null;
+      }
+    })(),
+  ].filter(Boolean);
+
+  for (const candidate of candidates) {
+    try {
+      require("node:fs").accessSync(candidate);
+      return candidate;
+    } catch {
+      // lanjut ke kandidat berikutnya
+    }
   }
+  return null;
 }
 
 const bin = findBinary();
 if (!bin) {
   console.error(`legus: binary untuk ${process.platform}/${process.arch} tidak ditemukan.`);
-  console.error(`Paket "${pkg}" tidak terpasang.`);
-  console.error("Platform yang sudah didukung: win32-x64.");
-  console.error("Alternatif: pasang dari sumber dengan `cargo install --git`.");
+  console.error("Paket ini hanya berisi binary Windows x64.");
+  console.error("Platform lain: pasang dari sumber dengan `cargo install --git`.");
   process.exit(1);
 }
 

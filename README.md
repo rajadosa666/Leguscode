@@ -31,8 +31,8 @@ legus --help
 
 Tanpa install global: `npx leguscode --help`.
 
-Butuh Node.js 18 atau lebih baru. Binary untuk Windows x64 dipasang otomatis
-dari paket `leguscode-win32-x64`.
+Butuh Node.js 18 atau lebih baru. Paket `leguscode` hanya berisi binary
+Windows x64; platform lain belum didukung lewat npm.
 
 ### Dari sumber (semua platform)
 

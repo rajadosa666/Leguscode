@@ -1,4 +1,6 @@
-# Pemakaian
+# leguscode
+
+CLI coding agent berbahasa Rust: agent loop, tool, sesi, dan TUI.
 
 ```powershell
 npm install -g leguscode
@@ -9,6 +11,13 @@ Tanpa install global:
 
 ```powershell
 npx leguscode --help
+```
+
+Paket ini hanya berisi binary **Windows x64**. Platform lain belum didukung
+lewat npm; untuk sementara pasang dari sumber:
+
+```sh
+cargo install --git https://github.com/rajadosa666/Leguscode --bin legus
 ```
 
 # Konfigurasi
@@ -36,10 +45,9 @@ legus run "Baca README.md dan ringkas isinya"
 legus tui
 ```
 
-# Platform
+# Isi paket
 
-Saat ini paket binary hanya tersedia untuk **Windows x64**. Platform lain
-memakai jalur `cargo install`.
+- `bin/legus.js` — shim Node yang menjalankan `legus.exe`
+- `legus.exe` — binary Rust dengan static CRT, tanpa dependensi Visual C++ terpisah
 
-Binary asli ada di paket `leguscode-<platform>-<arch>` yang dipasang otomatis
-sebagai optional dependency sesuai platform kamu.
+Nama perintahnya `legus` karena ditentukan field `bin`, bukan nama paket.
