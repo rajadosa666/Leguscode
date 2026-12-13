@@ -29,7 +29,10 @@ pub struct ToolRegistry {
 
 impl Default for ToolRegistry {
     fn default() -> Self {
-        Self::new()
+        Self {
+            tools: HashMap::new(),
+            handlers: HashMap::new(),
+        }
     }
 }
 

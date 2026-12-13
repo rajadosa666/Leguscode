@@ -75,6 +75,10 @@ async fn main() -> Result<()> {
             let sid = session
                 .clone()
                 .unwrap_or_else(|| Uuid::new_v4().to_string());
+
+            // Pastikan sesi sudah ada di database
+            session_store.ensure_session(&sid)?;
+
             let existing = session_store.get_messages(sid.as_str())?;
             let messages: Vec<Message> = existing
                 .into_iter()

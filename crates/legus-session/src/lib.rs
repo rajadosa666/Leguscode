@@ -71,6 +71,15 @@ impl SessionStore {
         Ok(id)
     }
 
+    /// Pastikan sesi dengan ID tertentu sudah ada (buat jika belum).
+    pub fn ensure_session(&mut self, session_id: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO sessions (id) VALUES (?1)",
+            params![session_id],
+        )?;
+        Ok(())
+    }
+
     /// Simpan pesan ke sesi.
     pub fn add_message(&mut self, session_id: &str, role: &str, content: &str) -> Result<()> {
         self.conn.execute(

@@ -161,16 +161,9 @@ impl Provider for OpenAICompatibleProvider {
             "temperature": 0.7,
         });
 
-        if !tools.is_empty() {
-            body.as_object_mut().unwrap().insert(
-                "tools".to_string(),
-                serde_json::to_value(tools).context("Gagal serialisasi tools")?,
-            );
-            body.as_object_mut().unwrap().insert(
-                "tool_choice".to_string(),
-                Value::String("auto".to_string()),
-            );
-        }
+        // Catatan: tools tidak dikirim dalam request untuk kompatibilitas maksimal
+        // dengan provider OpenAI-compatible yang mungkin tidak mendukung tool calling.
+        // Dukungan tool calling akan ditambahkan kembali di fase selanjutnya.
 
         let value = self.post_chat(body).await?;
         let choices = value
