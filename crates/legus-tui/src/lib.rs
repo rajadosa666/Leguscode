@@ -166,7 +166,13 @@ fn render(
                     .title("Conversation"),
             )
             .wrap(Wrap { trim: false });
-        f.render_widget(messages, chunks[1]);
+
+        // Gulir ke bawah agar pesan terbaru selalu terlihat.
+        let inner_w = chunks[1].width.saturating_sub(2);
+        let inner_h = chunks[1].height.saturating_sub(2) as usize;
+        let line_count = messages.line_count(inner_w);
+        let scroll = line_count.saturating_sub(inner_h) as u16;
+        f.render_widget(messages.scroll((scroll, 0)), chunks[1]);
 
         // Input bar
         let input_paragraph = Paragraph::new(app.input.as_str()).block(
