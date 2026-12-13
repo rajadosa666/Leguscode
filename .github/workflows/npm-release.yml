@@ -1,0 +1,54 @@
+name: Rilis npm Windows
+
+# Dipicu oleh tag v*, misal v0.1.0. Urutan publikasi penting:
+# paket platform dulu, launcher setelahnya, karena launcher menyatakan
+# paket platform sebagai optionalDependency.
+on:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  publish:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Pasang Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-npm
+
+      - name: Pasang Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          registry-url: https://registry.npmjs.org
+
+      - name: Build static CRT
+        run: cargo build --release --target x86_64-pc-windows-msvc
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+
+      - name: Salin binary ke paket platform
+        run: Copy-Item target/x86_64-pc-windows-msvc/release/legus.exe npm/platform/legus-win32-x64/legus.exe
+
+      - name: Samakan versi npm dengan tag
+        run: node scripts/set-npm-version.mjs "${{ github.ref_name }}"
+
+      - name: Publish legus-win32-x64
+        working-directory: npm/platform/legus-win32-x64
+        run: npm publish --access public
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
+      - name: Publish legus (launcher)
+        working-directory: npm
+        run: npm publish --access public
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
