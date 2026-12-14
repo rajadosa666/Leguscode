@@ -43,6 +43,10 @@ enum Commands {
         /// Izinkan agent menjalankan perintah shell tanpa konfirmasi
         #[arg(long)]
         allow_shell: bool,
+
+        /// Mode plan: hanya membaca, tanpa mengubah berkas
+        #[arg(long)]
+        plan: bool,
     },
 
     /// Jalankan TUI interaktif (sama dengan menjalankan legus tanpa argumen)
@@ -91,7 +95,7 @@ async fn main() -> Result<()> {
     };
 
     match command {
-        Commands::Run { prompt, stream, allow_shell } => {
+        Commands::Run { prompt, stream, allow_shell, plan } => {
             let sid = resume
                 .clone()
                 .unwrap_or_else(|| Uuid::new_v4().to_string());
@@ -139,6 +143,11 @@ async fn main() -> Result<()> {
                 &tool_registry,
                 tx,
                 allow_shell,
+                if plan {
+                    legus_runtime::AgentMode::Plan
+                } else {
+                    legus_runtime::AgentMode::Build
+                },
             )
             .await;
 

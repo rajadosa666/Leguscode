@@ -17,6 +17,9 @@ CLI agent coding berbahasa Rust. Satu agent loop, banyak provider LLM.
 - Hitung token (dan biaya bila `price_in`/`price_out` diisi)
 - `legus sessions` mengelola riwayat; `--continue` melanjutkan sesi terakhir
 - Riwayat percakapan disimpan di SQLite (`legus.db`)
+- Mode plan (hanya membaca) dan build (boleh mengubah), `tab` di TUI atau
+  `--plan` di CLI. Mode plan menolak write/edit/bash.
+- Konfirmasi izin sebelum write/edit/bash dari TUI, dengan panel `y/n`.
 - Pengaturan di TUI: tambah/hapus provider, pilih model dari daftar provider,
   ubah provider aktif, default, dan max iterasi. Semua menulis `legus.json`
   tanpa perlu restart.
@@ -90,6 +93,9 @@ legus run -p groq --stream "Hitung 1 sampai 10"
 # izinkan agent menjalankan perintah shell
 legus run -p groq --allow-shell "jalankan cargo test"
 
+# mode plan: hanya membaca, tidak mengubah berkas
+legus run -p groq --plan "rencanakan refactor modul config"
+
 # lanjutkan sesi yang sama
 legus run -p groq --session s1 "Terima kasih"
 
@@ -112,6 +118,7 @@ legus -p groq --continue
 #   @                      pilih berkas (autocomplete)
 #   /                      menu perintah
 #   /settings              atur provider, model, dan tampilan
+#   tab                    ganti mode plan/build
 #   esc                    batalkan agen yang berjalan
 #   pgup / pgdn / home / end   gulir riwayat
 #   f1                     bantuan

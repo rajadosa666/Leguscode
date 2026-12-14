@@ -28,6 +28,23 @@ Pakai perintah yang sesuai platform ini saat memanggil tool bash.",
     )
 }
 
+/// Perilaku agent. Plan hanya membaca, build boleh mengubah.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentMode {
+    Plan,
+    Build,
+}
+
+impl AgentMode {
+    /// Tool yang diizinkan pada mode ini.
+    pub fn allows(&self, tool: &str) -> bool {
+        match self {
+            AgentMode::Build => true,
+            AgentMode::Plan => matches!(tool, "read" | "ls" | "grep" | "glob" | "git"),
+        }
+    }
+}
+
 /// Event yang dikirim ke TUI selama agent berjalan.
 pub enum UiEvent {
     /// Potongan teks asisten (streaming).
@@ -112,6 +129,7 @@ pub async fn run_agent(
     tool_registry: &ToolRegistry,
     tx: Option<mpsc::UnboundedSender<UiEvent>>,
     allow_shell: bool,
+    mode: AgentMode,
 ) -> Result<(String, Vec<Message>, Usage)> {
     let provider = provider_name
         .and_then(|n| registry.get(n))
@@ -120,13 +138,21 @@ pub async fn run_agent(
 
     let mut all_messages = messages;
     if !all_messages.iter().any(|m| m.role == "system") {
-        all_messages.insert(0, Message::system(&system_prompt()));
+        let mut prompt = system_prompt();
+        if mode == AgentMode::Plan {
+            prompt.push_str(
+                "\n\nMode plan aktif: hanya membaca. Jangan mengubah berkas, \
+jangan menjalankan perintah shell. Rancang langkah lalu jelaskan rencananya.",
+            );
+        }
+        all_messages.insert(0, Message::system(&prompt));
     }
     all_messages.push(Message::user(&expand_mentions(prompt)));
 
     let tools: Vec<Tool> = tool_registry
         .list()
         .into_iter()
+        .filter(|td| mode.allows(&td.name))
         .map(|td| Tool {
             r#type: "function".to_string(),
             function: ToolFunction {
@@ -201,14 +227,47 @@ pub async fn run_agent(
             all_messages.push(assistant_msg);
 
             for tool_call in tool_calls {
-                // Gerbang izin untuk tool shell.
-                let denied: Option<String> = if tool_call.name == "bash" {
-                    let command = tool_call
-                        .arguments
-                        .get("command")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
+                // Mode plan menolak tool yang mengubah berkas.
+                if !mode.allows(&tool_call.name) {
+                    let msg = format!(
+                        "Mode plan: tool '{}' tidak diizinkan. Tekan tab untuk pindah ke mode build.",
+                        tool_call.name
+                    );
+                    all_messages.push(Message::tool(&tool_call.id, &msg));
+                    if let Some(ref tx) = tx {
+                        let _ = tx.send(UiEvent::AssistantText(format!(
+                            "\n[Tool: {}]\n{}\n",
+                            tool_call.name, msg
+                        )));
+                    } else {
+                        eprintln!("[Tool: {}]\n{}\n", tool_call.name, msg);
+                    }
+                    continue;
+                }
+
+                // Gerbang izin: shell selalu, tulis/edit hanya saat ada UI.
+                let needs_permission = tool_call.name == "bash"
+                    || ((tool_call.name == "write" || tool_call.name == "edit") && tx.is_some());
+
+                let denied: Option<String> = if needs_permission {
+                    let command = if tool_call.name == "bash" {
+                        tool_call
+                            .arguments
+                            .get("command")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string()
+                    } else {
+                        format!(
+                            "{} {}",
+                            tool_call.name,
+                            tool_call
+                                .arguments
+                                .get("path")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("(tanpa path)")
+                        )
+                    };
 
                     let approved = if let Some(ref tx) = tx {
                         let (otx, orx) = tokio::sync::oneshot::channel();
@@ -225,7 +284,7 @@ pub async fn run_agent(
                         None
                     } else {
                         Some(if tx.is_some() {
-                            "Perintah ditolak pengguna.".to_string()
+                            "Ditolak pengguna.".to_string()
                         } else {
                             "Ditolak: tool bash butuh izin. Jalankan dengan --allow-shell untuk mengizinkan.".to_string()
                         })
@@ -360,6 +419,7 @@ mod tests {
             &tools,
             None,
             false,
+            AgentMode::Build,
         )
         .await
         .unwrap();
@@ -461,6 +521,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_plan_mode_rejects_write() {
+        struct WriteProvider;
+        #[async_trait]
+        impl Provider for WriteProvider {
+            fn name(&self) -> &str {
+                "writemock"
+            }
+            async fn chat_complete(
+                &self,
+                messages: &[Message],
+                _t: &[Tool],
+                _d: Option<DeltaFn<'_>>,
+            ) -> Result<Completion> {
+                if let Some(m) = messages.iter().find(|m| m.role == "tool") {
+                    return Ok(Completion {
+                        text: Some(m.content.clone()),
+                        tool_calls: None,
+                        usage: None,
+                    });
+                }
+                Ok(Completion {
+                    text: None,
+                    tool_calls: Some(vec![ToolCall {
+                        id: "w1".to_string(),
+                        name: "write".to_string(),
+                        arguments: serde_json::json!({"path": "x.txt", "content": "y"}),
+                    }]),
+                    usage: None,
+                })
+            }
+        }
+
+        let registry = ProviderRegistry::from_providers(vec![Box::new(WriteProvider)]);
+        let config = AppConfig {
+            providers: std::collections::HashMap::new(),
+            default_provider: None,
+            max_iterations: None,
+        };
+        let tools = default_tool_registry();
+        let (text, _, _) = run_agent(
+            "tulis",
+            Some("writemock"),
+            &registry,
+            &config,
+            Vec::new(),
+            &tools,
+            None,
+            false,
+            AgentMode::Plan,
+        )
+        .await
+        .unwrap();
+        assert!(text.contains("Mode plan"), "harus ditolak: {text}");
+    }
+
+    #[tokio::test]
     async fn test_bash_denied_without_permission() {
         let registry = ProviderRegistry::from_providers(vec![Box::new(BashProvider)]);
         let config = AppConfig {
@@ -478,6 +594,7 @@ mod tests {
             &tools,
             None,
             false,
+            AgentMode::Build,
         )
         .await
         .unwrap();
@@ -503,6 +620,7 @@ mod tests {
             &tools,
             None,
             true,
+            AgentMode::Build,
         )
         .await
         .unwrap();
@@ -543,7 +661,17 @@ mod tests {
         };
         let tools = default_tool_registry();
 
-        let err = run_agent("x", Some("loop"), &registry, &config, Vec::new(), &tools, None, false)
+        let err = run_agent(
+            "x",
+            Some("loop"),
+            &registry,
+            &config,
+            Vec::new(),
+            &tools,
+            None,
+            false,
+            AgentMode::Build,
+        )
             .await
             .unwrap_err();
         assert!(err.to_string().contains("batas maksimum 3"));

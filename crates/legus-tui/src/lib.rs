@@ -8,7 +8,7 @@ use crossterm::terminal::{
 };
 use legus_config::{AppConfig, ProviderConfig, ProviderType};
 use legus_provider::{Message, ProviderRegistry, Usage};
-use legus_runtime::{default_tool_registry, run_agent, UiEvent};
+use legus_runtime::{default_tool_registry, run_agent, AgentMode, UiEvent};
 use legus_session::SessionStore;
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -286,6 +286,7 @@ struct App {
     popup: Option<Popup>,
     modals: Vec<Modal>,
     animations: bool,
+    mode: AgentMode,
     task: Option<JoinHandle<()>>,
     quit: bool,
 }
@@ -321,6 +322,7 @@ impl App {
             popup: None,
             modals: Vec::new(),
             animations: true,
+            mode: AgentMode::Build,
             task: None,
             quit: false,
         }
@@ -520,8 +522,16 @@ fn render(app: &App, terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> R
             ))
         };
 
+        let (mode_label, mode_color) = match app.mode {
+            AgentMode::Plan => ("plan", theme::WARN),
+            AgentMode::Build => ("build", theme::ACCENT),
+        };
         let meta = Line::from(vec![
-            Span::styled("legus", Style::default().fg(theme::ACCENT)),
+            Span::styled(
+                format!("{mode_label} "),
+                Style::default().fg(mode_color),
+            ),
+            Span::styled("legus", Style::default().fg(theme::TEXT)),
             Span::styled(format!("  {}", app.model), Style::default().fg(theme::TEXT)),
             Span::styled(
                 format!("  {}", app.provider),
@@ -1585,7 +1595,21 @@ fn handle_key(
         }
         KeyCode::Tab => {
             if app.popup.is_some() {
-                accept_popup(app);
+                if accept_popup(app) {
+                    run_command(app, sessions, &*registry, config);
+                }
+            } else if !app.running {
+                app.mode = match app.mode {
+                    AgentMode::Build => AgentMode::Plan,
+                    AgentMode::Plan => AgentMode::Build,
+                };
+                app.push(
+                    "info",
+                    match app.mode {
+                        AgentMode::Plan => "mode plan: hanya membaca",
+                        AgentMode::Build => "mode build: boleh mengubah berkas",
+                    },
+                );
             }
         }
         KeyCode::Up => {
@@ -1780,6 +1804,7 @@ fn send_prompt(
     let tools2 = tools.clone();
     let config2 = config.clone();
     let provider = app.provider.clone();
+    let mode = app.mode;
 
     app.task = Some(tokio::spawn(async move {
         match run_agent(
@@ -1791,6 +1816,7 @@ fn send_prompt(
             &tools2,
             Some(tx2.clone()),
             false,
+            mode,
         )
         .await
         {
