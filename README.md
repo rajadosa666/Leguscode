@@ -120,6 +120,7 @@ legus -p groq --continue
 #   @                      pilih berkas (autocomplete)
 #   /                      menu perintah
 #   /settings              atur provider, model, dan tampilan
+#   /sessions              daftar sesi, enter untuk membuka
 #   tab                    ganti mode plan/build
 #   esc                    batalkan agen yang berjalan
 #   pgup / pgdn / home / end   gulir riwayat

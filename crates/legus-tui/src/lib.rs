@@ -161,6 +161,12 @@ fn mask_key(key: &str) -> String {
     format!("{head}••••{tail}")
 }
 
+/// Daftar sesi tersimpan.
+struct SessionList {
+    items: Vec<(String, String, String)>, // id, judul, waktu
+    sel: usize,
+}
+
 /// Pemilih model untuk satu provider.
 struct ModelPicker {
     provider: String,
@@ -272,6 +278,7 @@ enum Modal {
     Settings(SettingsState),
     ProviderForm(Box<ProviderForm>),
     ModelPicker(Box<ModelPicker>),
+    Sessions(SessionList),
     Confirm(Confirm),
 }
 
@@ -453,13 +460,14 @@ fn file_candidates() -> Vec<String> {
     out
 }
 
-const COMMANDS: [(&str, &str); 8] = [
+const COMMANDS: [(&str, &str); 9] = [
     ("/help", "daftar perintah dan tombol"),
     ("/settings", "atur provider, model, dan tampilan"),
     ("/status", "provider, tool, sesi, token"),
     ("/clear", "hapus riwayat sesi ini"),
     ("/model", "ganti provider: /model <nama>"),
     ("/undo", "batalkan perubahan berkas terakhir"),
+    ("/sessions", "daftar sesi tersimpan"),
     ("/new", "mulai sesi baru"),
     ("/quit", "keluar"),
 ];
@@ -687,6 +695,7 @@ fn render(app: &App, terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> R
                 draw_panel(f, &panel_provider_form(form), parts[1].y)
             }
             Some(Modal::ModelPicker(mp)) => draw_panel(f, &panel_model_picker(mp), parts[1].y),
+            Some(Modal::Sessions(list)) => draw_panel(f, &panel_sessions(list), parts[1].y),
             Some(Modal::Confirm(c)) => draw_panel(f, &panel_confirm(c), parts[1].y),
             None => {}
         }
@@ -940,6 +949,34 @@ fn panel_model_picker(mp: &ModelPicker) -> Panel {
     }
 }
 
+fn panel_sessions(list: &SessionList) -> Panel {
+    let items: Vec<PanelItem> = list
+        .items
+        .iter()
+        .map(|(_, title, time)| PanelItem {
+            section: None,
+            label: if title.is_empty() {
+                "(tanpa pesan)".to_string()
+            } else {
+                title.clone()
+            },
+            value: time.clone(),
+        })
+        .collect();
+    Panel {
+        title: " Sesi".to_string(),
+        search: None,
+        items,
+        sel: Some(list.sel),
+        note: if list.items.is_empty() {
+            Some("belum ada sesi tersimpan".to_string())
+        } else {
+            None
+        },
+        footer: vec![("enter", "buka"), ("esc", "tutup")],
+    }
+}
+
 fn panel_confirm(c: &Confirm) -> Panel {
     Panel {
         title: " Konfirmasi".to_string(),
@@ -1016,6 +1053,7 @@ fn handle_modal(
     tx: &mpsc::UnboundedSender<UiEvent>,
     config: &mut AppConfig,
     registry: &mut Arc<ProviderRegistry>,
+    sessions: &mut SessionStore,
 ) {
     let Some(mut modal) = app.modals.pop() else { return };
     let mut keep = true;
@@ -1149,6 +1187,31 @@ fn handle_modal(
                     }
                     None => mp.error = Some("ketik nama model atau pilih dari daftar".to_string()),
                 }
+            }
+            _ => {}
+        },
+        Modal::Sessions(list) => match key.code {
+            KeyCode::Esc => keep = false,
+            KeyCode::Up => list.sel = list.sel.saturating_sub(1),
+            KeyCode::Down => {
+                if list.sel + 1 < list.items.len() {
+                    list.sel += 1;
+                }
+            }
+            KeyCode::Enter => {
+                if let Some((id, _, _)) = list.items.get(list.sel).cloned() {
+                    app.session_id = id.clone();
+                    app.items.clear();
+                    if let Ok(msgs) = sessions.get_messages(&id) {
+                        for m in msgs {
+                            if m.role != "tool" {
+                                app.push(&m.role, &m.content);
+                            }
+                        }
+                    }
+                    app.push("info", &format!("sesi {id} dibuka"));
+                }
+                keep = false;
             }
             _ => {}
         },
@@ -1676,7 +1739,7 @@ fn handle_key(
 
     // Popup mengambil alih seluruh tombol selama terbuka.
     if !app.modals.is_empty() {
-        handle_modal(app, key, tx, config, registry);
+        handle_modal(app, key, tx, config, registry, sessions);
         return;
     }
 
@@ -1849,6 +1912,17 @@ fn run_command(app: &mut App, sessions: &mut SessionStore, registry: &Arc<Provid
             app.items.clear();
             let _ = sessions.clear_messages(&app.session_id);
             app.push("info", "riwayat dibersihkan");
+        }
+        "/sessions" => {
+            let rows = sessions.list_sessions().unwrap_or_default();
+            let items: Vec<(String, String, String)> = rows
+                .into_iter()
+                .map(|(id, time)| {
+                    let title = sessions.preview(&id).unwrap_or_default();
+                    (id, title, time.chars().take(16).collect())
+                })
+                .collect();
+            app.modals.push(Modal::Sessions(SessionList { items, sel: 0 }));
         }
         "/new" => {
             app.items.clear();

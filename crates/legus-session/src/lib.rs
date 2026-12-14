@@ -115,6 +115,23 @@ impl SessionStore {
         Ok(messages)
     }
 
+    /// Cuplikan pesan user pertama, dipakai sebagai judul sesi.
+    pub fn preview(&self, session_id: &str) -> Option<String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT content FROM messages WHERE session_id = ?1 AND role = 'user' ORDER BY id ASC LIMIT 1",
+            )
+            .ok()?;
+        let text: Option<String> = stmt
+            .query_row(params![session_id], |row| row.get(0))
+            .ok();
+        text.map(|t| {
+            let one_line = t.lines().next().unwrap_or("").trim().to_string();
+            one_line.chars().take(48).collect()
+        })
+    }
+
     /// Hapus semua pesan dalam sesi (sesi tetap ada).
     pub fn clear_messages(&mut self, session_id: &str) -> Result<()> {
         self.conn.execute(
