@@ -8,3 +8,5 @@ tui.log
 .legus/
 node_modules/
 npm/legus.exe
+tui_raw.bin
+tui_shot.html
