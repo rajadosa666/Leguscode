@@ -46,9 +46,89 @@ enum PopupKind {
     File,
 }
 
+/// Satu baris yang bisa dipilih di panel settings.
+struct SettingItem {
+    section: Option<&'static str>,
+    label: &'static str,
+    value: String,
+    action: SettingAction,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum SettingAction {
+    CycleProvider,
+    CycleDefault,
+    MaxIter,
+    ModelPicker,
+    ToggleAnim,
+}
+
+struct SettingsState {
+    items: Vec<SettingItem>,
+    sel: usize,
+    search: String,
+}
+
+impl SettingsState {
+    fn build(app: &App, config: &AppConfig) -> Self {
+        let provider = app.provider.clone();
+        let model = app.model.clone();
+        let default = config.default_provider.clone().unwrap_or_default();
+        let items = vec![
+            SettingItem {
+                section: Some("Provider"),
+                label: "Aktif",
+                value: provider,
+                action: SettingAction::CycleProvider,
+            },
+            SettingItem {
+                section: None,
+                label: "Model",
+                value: model,
+                action: SettingAction::ModelPicker,
+            },
+            SettingItem {
+                section: None,
+                label: "Default",
+                value: default,
+                action: SettingAction::CycleDefault,
+            },
+            SettingItem {
+                section: Some("Umum"),
+                label: "Max iterasi",
+                value: config.max_iterations().to_string(),
+                action: SettingAction::MaxIter,
+            },
+            SettingItem {
+                section: Some("Tampilan"),
+                label: "Animasi",
+                value: if app.animations { "on" } else { "off" }.to_string(),
+                action: SettingAction::ToggleAnim,
+            },
+        ];
+        Self {
+            items,
+            sel: 0,
+            search: String::new(),
+        }
+    }
+
+    /// Baris yang lolos filter pencarian.
+    fn visible(&self) -> Vec<usize> {
+        let q = self.search.to_lowercase();
+        self.items
+            .iter()
+            .enumerate()
+            .filter(|(_, it)| q.is_empty() || it.label.to_lowercase().contains(&q))
+            .map(|(i, _)| i)
+            .collect()
+    }
+}
+
 /// Lapisan modal. Ditumpuk, `esc` menutup satu lapis.
 enum Modal {
     Help,
+    Settings(SettingsState),
 }
 
 struct Popup {
@@ -76,6 +156,7 @@ struct App {
     pending_permission: Option<(String, tokio::sync::oneshot::Sender<bool>)>,
     popup: Option<Popup>,
     modals: Vec<Modal>,
+    animations: bool,
     task: Option<JoinHandle<()>>,
     quit: bool,
 }
@@ -110,6 +191,7 @@ impl App {
             pending_permission: None,
             popup: None,
             modals: Vec::new(),
+            animations: true,
             task: None,
             quit: false,
         }
@@ -221,8 +303,9 @@ fn file_candidates() -> Vec<String> {
     out
 }
 
-const COMMANDS: [(&str, &str); 7] = [
+const COMMANDS: [(&str, &str); 8] = [
     ("/help", "daftar perintah dan tombol"),
+    ("/settings", "atur provider, model, dan tampilan"),
     ("/status", "provider, tool, sesi, token"),
     ("/clear", "hapus riwayat sesi ini"),
     ("/model", "ganti provider: /model <nama>"),
@@ -243,7 +326,7 @@ fn column(area: Rect) -> Rect {
     }
 }
 
-fn render(app: &App, terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<()> {
+fn render(app: &App, config: &AppConfig, terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<()> {
     terminal.draw(|f| {
         let full = f.size();
         let outer = Layout::default()
@@ -425,7 +508,7 @@ fn render(app: &App, terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> R
 
         // ── Modal di atas segalanya ─────────────────────────────────────
         if !app.modals.is_empty() {
-            render_modal(f, app);
+            render_modal(f, app, config);
         }
     })?;
     Ok(())
@@ -468,22 +551,275 @@ fn help_lines() -> Vec<Line<'static>> {
     ]
 }
 
-fn render_modal(f: &mut ratatui::Frame, app: &App) {
+fn render_modal(f: &mut ratatui::Frame, app: &App, config: &AppConfig) {
     let Some(modal) = app.modals.last() else { return };
-    let (title, lines) = match modal {
-        Modal::Help => (" bantuan ", help_lines()),
+    match modal {
+        Modal::Help => {
+            let lines = help_lines();
+            let area = popup_rect(f.size(), lines.len() as u16);
+            f.render_widget(Clear, area);
+            f.render_widget(
+                Paragraph::new(lines).block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(theme::ACCENT))
+                        .title(" bantuan "),
+                ),
+                area,
+            );
+        }
+        Modal::Settings(st) => draw_settings(f, st, config),
+    }
+}
+
+/// Panel settings bergaya referensi: judul, pencarian, header bagian, baris nilai.
+fn draw_settings(f: &mut ratatui::Frame, st: &SettingsState, config: &AppConfig) {
+    const PURPLE: Color = Color::Rgb(180, 142, 173);
+    const PANEL: Color = Color::Rgb(16, 16, 18);
+    const SEL_BG: Color = Color::Rgb(245, 201, 160);
+
+    let visible = st.visible();
+    let headers = {
+        let mut n = 0usize;
+        let mut last: Option<&str> = None;
+        for &i in &visible {
+            if let Some(sec) = st.items[i].section {
+                if Some(sec) != last {
+                    n += 1;
+                    last = Some(sec);
+                }
+            }
+        }
+        n
     };
-    let area = popup_rect(f.size(), lines.len() as u16);
+
+    // judul, kosong, search, kosong, baris, kosong, footer = 7 + padding 2
+    let content_h = (visible.len() + headers + 9) as u16;
+    let area = popup_rect(f.size(), content_h);
     f.render_widget(Clear, area);
+    // Isi latar panel per sel agar tampak satu blok, bukan baris bergaris.
+    {
+        let buf = f.buffer_mut();
+        for y in area.top()..area.bottom() {
+            for x in area.left()..area.right() {
+                buf.get_mut(x, y).set_bg(PANEL);
+            }
+        }
+    }
+
+    // Sisakan satu kolom agar karakter terakhir tidak terpotong di tepi.
+    let inner_w = area.width.saturating_sub(5) as usize;
+    let mut lines: Vec<Line> = Vec::new();
+
+    // Judul + esc
+    let pad = inner_w.saturating_sub(" Settings".len() + 3 + 1);
+    lines.push(Line::from(vec![
+        Span::styled(" Settings", Style::default().fg(theme::TEXT)),
+        Span::raw(" ".repeat(pad)),
+        Span::styled("esc", Style::default().fg(theme::DIM)),
+    ]));
+    lines.push(Line::from(""));
+
+    // Pencarian
+    if st.search.is_empty() {
+        lines.push(Line::from(Span::styled(
+            " Search",
+            Style::default().fg(theme::DIM),
+        )));
+    } else {
+        lines.push(Line::from(Span::styled(
+            format!(" {}", st.search),
+            Style::default().fg(theme::TEXT),
+        )));
+    }
+    lines.push(Line::from(""));
+
+    // Baris
+    let selected_item = visible.get(st.sel).copied();
+    let mut last_section: Option<&str> = None;
+    for &i in &visible {
+        let it = &st.items[i];
+        if let Some(sec) = it.section {
+            if Some(sec) != last_section {
+                lines.push(Line::from(Span::styled(
+                    format!(" {sec}"),
+                    Style::default().fg(PURPLE),
+                )));
+                last_section = Some(sec);
+            }
+        }
+        let is_sel = selected_item == Some(i);
+        let label = format!(" {} {}", if is_sel { "•" } else { " " }, it.label);
+        let val = format!("{} ", it.value);
+        let gap = inner_w.saturating_sub(label.chars().count() + val.chars().count() + 1);
+        let style = if is_sel {
+            Style::default().fg(Color::Black).bg(SEL_BG)
+        } else {
+            Style::default().fg(theme::TEXT)
+        };
+        let val_style = if is_sel {
+            Style::default().fg(Color::Black).bg(SEL_BG)
+        } else {
+            Style::default().fg(theme::DIM)
+        };
+        lines.push(Line::from(vec![
+            Span::styled(label, style),
+            Span::styled(" ".repeat(gap), style),
+            Span::styled(val, val_style),
+        ]));
+    }
+
+    lines.push(Line::from(""));
+    let mut foot = vec![
+        Span::styled(" ←/→ ", Style::default().fg(theme::ACCENT)),
+        Span::styled("ubah   ", Style::default().fg(theme::DIM)),
+        Span::styled("enter ", Style::default().fg(theme::ACCENT)),
+        Span::styled("buka   ", Style::default().fg(theme::DIM)),
+        Span::styled("esc ", Style::default().fg(theme::ACCENT)),
+        Span::styled("tutup", Style::default().fg(theme::DIM)),
+    ];
+    if st.items.is_empty() {
+        foot = vec![Span::styled(" tidak ada pengaturan", Style::default().fg(theme::DIM))];
+    }
+    lines.push(Line::from(foot));
+
+    let _ = config;
+    // Setiap baris dipad sampai lebar penuh dengan latar panel, agar blok
+    // tampak rata dan bukan bergaris-garis.
+    let filled: Vec<Line> = lines
+        .into_iter()
+        .map(|line| {
+            let w: usize = line.spans.iter().map(|s| s.content.chars().count()).sum();
+            let mut spans = line.spans;
+            if w < inner_w {
+                spans.push(Span::styled(
+                    " ".repeat(inner_w - w),
+                    Style::default().fg(theme::TEXT).bg(PANEL),
+                ));
+            }
+            Line::from(spans)
+        })
+        .collect();
+
     f.render_widget(
-        Paragraph::new(lines).block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(theme::ACCENT))
-                .title(title),
-        ),
-        area,
+        Paragraph::new(filled).block(Block::default().borders(Borders::NONE)),
+        Rect {
+            x: area.x + 2,
+            y: area.y + 1,
+            width: area.width.saturating_sub(4),
+            height: area.height.saturating_sub(2),
+        },
     );
+}
+
+/// Tombol selama modal terbuka.
+///
+/// Modal diambil keluar dari tumpukan sementara agar bisa meminjam `App`
+/// secara mutable di dalam penanganannya.
+fn handle_modal(
+    app: &mut App,
+    key: crossterm::event::KeyEvent,
+    config: &mut AppConfig,
+    registry: &Arc<ProviderRegistry>,
+) {
+    let Some(mut modal) = app.modals.pop() else { return };
+    let mut keep = true;
+
+    match &mut modal {
+        Modal::Help => {
+            if matches!(key.code, KeyCode::Esc | KeyCode::F(1)) {
+                keep = false;
+            }
+        }
+        Modal::Settings(st) => match key.code {
+            KeyCode::Esc => keep = false,
+            KeyCode::Up => st.sel = st.sel.saturating_sub(1),
+            KeyCode::Down => {
+                let n = st.visible().len();
+                if st.sel + 1 < n {
+                    st.sel += 1;
+                }
+            }
+            KeyCode::Backspace => {
+                st.search.pop();
+                st.sel = 0;
+            }
+            KeyCode::Left | KeyCode::Right => {
+                let dir = if key.code == KeyCode::Right { 1 } else { -1 };
+                apply_change(app, st, dir, config, registry);
+            }
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                st.search.push(c);
+                st.sel = 0;
+            }
+            _ => {}
+        },
+    }
+
+    if keep {
+        app.modals.push(modal);
+    }
+}
+
+/// Ubah nilai baris terpilih.
+fn apply_change(
+    app: &mut App,
+    st: &mut SettingsState,
+    dir: i32,
+    config: &mut AppConfig,
+    registry: &Arc<ProviderRegistry>,
+) {
+    let visible = st.visible();
+    let Some(&idx) = visible.get(st.sel) else { return };
+
+    match st.items[idx].action {
+        SettingAction::CycleProvider => {
+            let mut names: Vec<String> = config.providers.keys().cloned().collect();
+            names.sort();
+            if names.is_empty() {
+                return;
+            }
+            let cur = names.iter().position(|n| *n == app.provider).unwrap_or(0) as i32;
+            let next = ((cur + dir).rem_euclid(names.len() as i32)) as usize;
+            app.provider = names[next].clone();
+            if let Some(p) = config.provider(&app.provider) {
+                app.model = p.model.clone();
+            }
+            let _ = registry;
+            st.items[idx].value = app.provider.clone();
+            if let Some(v) = st.items.get_mut(idx + 1) {
+                v.value = app.model.clone();
+            }
+        }
+        SettingAction::CycleDefault => {
+            let mut names: Vec<String> = config.providers.keys().cloned().collect();
+            names.sort();
+            if names.is_empty() {
+                return;
+            }
+            let cur = config
+                .default_provider
+                .as_ref()
+                .and_then(|d| names.iter().position(|n| n == d))
+                .unwrap_or(0) as i32;
+            let next = ((cur + dir).rem_euclid(names.len() as i32)) as usize;
+            config.default_provider = Some(names[next].clone());
+            let _ = config.save();
+            st.items[idx].value = names[next].clone();
+        }
+        SettingAction::MaxIter => {
+            let cur = config.max_iterations() as i32;
+            let next = (cur + dir).clamp(1, 50);
+            config.max_iterations = Some(next as usize);
+            let _ = config.save();
+            st.items[idx].value = next.to_string();
+        }
+        SettingAction::ToggleAnim => {
+            app.animations = !app.animations;
+            st.items[idx].value = if app.animations { "on" } else { "off" }.to_string();
+        }
+        SettingAction::ModelPicker => {}
+    }
 }
 
 /// Bungkus teks per kata agar setiap baris muat, termasuk baris berspasi.
@@ -607,7 +943,7 @@ async fn run_inner(
     provider_name: Option<&str>,
     session_id: Option<&str>,
 ) -> Result<()> {
-    let config = AppConfig::load().context("Gagal memuat konfigurasi")?;
+    let mut config = AppConfig::load().context("Gagal memuat konfigurasi")?;
     let registry = Arc::new(
         ProviderRegistry::from_config(&config).context("Gagal menginisialisasi provider")?,
     );
@@ -639,7 +975,7 @@ async fn run_inner(
 
     loop {
         app.tick = app.tick.wrapping_add(1);
-        render(&app, terminal)?;
+        render(&app, &config, terminal)?;
 
         if app.quit {
             break;
@@ -650,7 +986,7 @@ async fn run_inner(
                 if key.kind != KeyEventKind::Press {
                     continue;
                 }
-                handle_key(&mut app, key, &tx, &registry, &config, &tools, &mut sessions);
+                handle_key(&mut app, key, &tx, &registry, &mut config, &tools, &mut sessions);
             }
         }
 
@@ -690,7 +1026,7 @@ fn handle_key(
     key: crossterm::event::KeyEvent,
     tx: &mpsc::UnboundedSender<UiEvent>,
     registry: &Arc<ProviderRegistry>,
-    config: &AppConfig,
+    config: &mut AppConfig,
     tools: &Arc<legus_tools::ToolRegistry>,
     sessions: &mut SessionStore,
 ) {
@@ -707,16 +1043,7 @@ fn handle_key(
 
     // Popup mengambil alih seluruh tombol selama terbuka.
     if !app.modals.is_empty() {
-        match key.code {
-            KeyCode::Esc => {
-                app.modals.pop();
-            }
-            KeyCode::F(1) => {
-                // F1 menutup bantuan bila sedang terbuka.
-                app.modals.pop();
-            }
-            _ => {}
-        }
+        handle_modal(app, key, config, registry);
         return;
     }
 
@@ -744,11 +1071,13 @@ fn handle_key(
         KeyCode::Enter if shift || ctrl => app.newline(),
         KeyCode::Enter => {
             if app.popup.is_some() {
-                accept_popup(app);
+                if accept_popup(app) {
+                    run_command(app, sessions, registry, config);
+                }
             } else if app.running {
                 // Jangan kirim saat agen berjalan.
             } else if app.input.trim_start().starts_with('/') {
-                run_command(app, sessions, registry);
+                run_command(app, sessions, registry, config);
             } else if !app.input.trim().is_empty() {
                 send_prompt(app, tx, registry, config, tools, sessions);
             }
@@ -827,16 +1156,17 @@ fn refresh_popup(app: &mut App) {
     app.popup = None;
 }
 
-fn accept_popup(app: &mut App) {
-    let Some(popup) = app.popup.take() else { return };
+fn accept_popup(app: &mut App) -> bool {
+    let Some(popup) = app.popup.take() else { return false };
     let Some(choice) = popup.items.get(popup.selected).cloned() else {
-        return;
+        return false;
     };
     match popup.kind {
         PopupKind::Command => {
             app.reset_input();
             app.input = choice;
             app.cursor = app.input.len();
+            return true;
         }
         PopupKind::File => {
             // Ganti kata terakhir yang diawali '@' dengan path terpilih.
@@ -849,9 +1179,10 @@ fn accept_popup(app: &mut App) {
             }
         }
     }
+    false
 }
 
-fn run_command(app: &mut App, sessions: &mut SessionStore, registry: &Arc<ProviderRegistry>) {
+fn run_command(app: &mut App, sessions: &mut SessionStore, registry: &Arc<ProviderRegistry>, config: &AppConfig) {
     let text = app.input.trim().to_string();
     let mut parts = text.splitn(2, ' ');
     let cmd = parts.next().unwrap_or("");
@@ -887,6 +1218,10 @@ fn run_command(app: &mut App, sessions: &mut SessionStore, registry: &Arc<Provid
             } else {
                 app.push("info", &format!("provider '{arg}' tidak dikenal"));
             }
+        }
+        "/settings" => {
+            app.modals
+                .push(Modal::Settings(SettingsState::build(app, config)));
         }
         "/status" => {
             let info = format!(
