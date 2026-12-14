@@ -326,7 +326,7 @@ fn column(area: Rect) -> Rect {
     }
 }
 
-fn render(app: &App, config: &AppConfig, terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<()> {
+fn render(app: &App, terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<()> {
     terminal.draw(|f| {
         let full = f.size();
         let outer = Layout::default()
@@ -362,47 +362,6 @@ fn render(app: &App, config: &AppConfig, terminal: &mut Terminal<CrosstermBacken
             );
         } else {
             render_chat(f, app, parts[0]);
-        }
-
-        // ── Popup @ dan / ────────────────────────────────────────────────
-        if let Some(popup) = &app.popup {
-            let h = (popup.items.len().min(6) as u16) + 2;
-            let area = Rect {
-                x: parts[1].x,
-                y: parts[1].y.saturating_sub(h),
-                width: parts[1].width,
-                height: h,
-            };
-            f.render_widget(Clear, area);
-            let rows: Vec<Line> = popup
-                .items
-                .iter()
-                .enumerate()
-                .map(|(i, it)| {
-                    let style = if i == popup.selected {
-                        Style::default().fg(Color::Black).bg(theme::ACCENT)
-                    } else {
-                        Style::default().fg(theme::TEXT)
-                    };
-                    let label = match popup.kind {
-                        PopupKind::Command => COMMANDS
-                            .iter()
-                            .find(|(c, _)| c == it)
-                            .map(|(c, d)| format!("{c}  {d}"))
-                            .unwrap_or_else(|| it.clone()),
-                        PopupKind::File => it.clone(),
-                    };
-                    Line::from(Span::styled(format!(" {label} "), style))
-                })
-                .collect();
-            f.render_widget(
-                Paragraph::new(rows).block(
-                    Block::default()
-                        .borders(Borders::ALL)
-                        .border_style(Style::default().fg(theme::DIM)),
-                ),
-                area,
-            );
         }
 
         // ── Kotak prompt ─────────────────────────────────────────────────
@@ -506,186 +465,222 @@ fn render(app: &App, config: &AppConfig, terminal: &mut Terminal<CrosstermBacken
             outer[1],
         );
 
+        // ── Popup @ dan / memakai panel yang sama dengan modal ──────────
+        if let Some(popup) = &app.popup {
+            let (title, footer) = match popup.kind {
+                PopupKind::Command => (
+                    " Perintah",
+                    vec![("enter", "jalankan"), ("esc", "tutup")],
+                ),
+                PopupKind::File => (" Berkas", vec![("enter", "pilih"), ("esc", "tutup")]),
+            };
+            let items: Vec<PanelItem> = popup
+                .items
+                .iter()
+                .map(|it| {
+                    let (label, value) = match popup.kind {
+                        PopupKind::Command => COMMANDS
+                            .iter()
+                            .find(|(c, _)| c == it)
+                            .map(|(c, d)| (c.to_string(), d.to_string()))
+                            .unwrap_or_else(|| (it.clone(), String::new())),
+                        PopupKind::File => (it.clone(), String::new()),
+                    };
+                    PanelItem {
+                        section: None,
+                        label,
+                        value,
+                    }
+                })
+                .collect();
+            let panel = Panel {
+                title: title.to_string(),
+                search: Some(String::new()),
+                items,
+                sel: Some(popup.selected),
+                footer,
+            };
+            draw_panel(f, &panel, parts[1].y);
+        }
+
+        // ── Izin shell juga memakai panel ───────────────────────────────
+        if let Some((cmd, _)) = &app.pending_permission {
+            let panel = Panel {
+                title: " Izin shell".to_string(),
+                search: None,
+                items: vec![PanelItem {
+                    section: None,
+                    label: cmd.clone(),
+                    value: String::new(),
+                }],
+                sel: None,
+                footer: vec![("y", "izinkan"), ("n", "tolak")],
+            };
+            draw_panel(f, &panel, parts[1].y);
+        }
+
         // ── Modal di atas segalanya ─────────────────────────────────────
-        if !app.modals.is_empty() {
-            render_modal(f, app, config);
+        match app.modals.last() {
+            Some(Modal::Help) => draw_panel(f, &panel_help(), f.size().height),
+            Some(Modal::Settings(st)) => draw_panel(f, &panel_settings(st), f.size().height),
+            None => {}
         }
     })?;
     Ok(())
 }
 
 /// Kotak popup di tengah layar.
-fn popup_rect(area: Rect, content_h: u16) -> Rect {
+/// Satu baris di dalam panel popup.
+struct PanelItem {
+    section: Option<&'static str>,
+    label: String,
+    value: String,
+}
+
+/// Panel popup bersama. Semua popup memakai bentuk ini: judul dengan `esc`,
+/// baris pencarian, header bagian, baris label-nilai, dan footer tombol.
+struct Panel {
+    title: String,
+    search: Option<String>,
+    items: Vec<PanelItem>,
+    sel: Option<usize>,
+    footer: Vec<(&'static str, &'static str)>,
+}
+
+const PANEL_BG: Color = Color::Rgb(16, 16, 18);
+const PANEL_SECTION: Color = Color::Rgb(180, 142, 173);
+const PANEL_SEL: Color = Color::Rgb(245, 201, 160);
+
+fn popup_rect(area: Rect, content_h: u16, max_bottom: u16) -> Rect {
     let w = area.width.saturating_sub(8).min(72);
-    let h = (content_h + 2).min(area.height.saturating_sub(4));
+    let h = (content_h + 2).min(area.height.saturating_sub(2));
+    let centered = area.y + area.height.saturating_sub(h) / 2;
+    // Jangan menimpa kotak prompt di bawah: panel berhenti sebelum batas itu.
+    let y = centered.min(max_bottom.saturating_sub(h)).max(area.y + 1);
     Rect {
         x: area.x + area.width.saturating_sub(w) / 2,
-        y: area.y + area.height.saturating_sub(h) / 2,
+        y,
         width: w,
         height: h,
     }
 }
 
-/// Isi popup bantuan.
-fn help_lines() -> Vec<Line<'static>> {
-    let row = |k: &str, d: &str| {
-        Line::from(vec![
-            Span::styled(format!(" {k:<10}"), Style::default().fg(theme::ACCENT)),
-            Span::styled(d.to_string(), Style::default().fg(theme::TEXT)),
-        ])
-    };
-    vec![
-        row("enter", "kirim prompt"),
-        row("shift+ent", "baris baru"),
-        row("@", "pilih berkas"),
-        row("/", "menu perintah"),
-        row("esc", "batalkan agen yang berjalan"),
-        row("pgup/pgdn", "gulir riwayat"),
-        row("f1", "bantuan ini"),
-        row("ctrl+c", "keluar"),
-        Line::from(""),
-        Line::from(Span::styled(
-            " tekan esc atau f1 untuk menutup",
-            Style::default().fg(theme::DIM),
-        )),
-    ]
-}
-
-fn render_modal(f: &mut ratatui::Frame, app: &App, config: &AppConfig) {
-    let Some(modal) = app.modals.last() else { return };
-    match modal {
-        Modal::Help => {
-            let lines = help_lines();
-            let area = popup_rect(f.size(), lines.len() as u16);
-            f.render_widget(Clear, area);
-            f.render_widget(
-                Paragraph::new(lines).block(
-                    Block::default()
-                        .borders(Borders::ALL)
-                        .border_style(Style::default().fg(theme::ACCENT))
-                        .title(" bantuan "),
-                ),
-                area,
-            );
-        }
-        Modal::Settings(st) => draw_settings(f, st, config),
-    }
-}
-
-/// Panel settings bergaya referensi: judul, pencarian, header bagian, baris nilai.
-fn draw_settings(f: &mut ratatui::Frame, st: &SettingsState, config: &AppConfig) {
-    const PURPLE: Color = Color::Rgb(180, 142, 173);
-    const PANEL: Color = Color::Rgb(16, 16, 18);
-    const SEL_BG: Color = Color::Rgb(245, 201, 160);
-
-    let visible = st.visible();
-    let headers = {
-        let mut n = 0usize;
-        let mut last: Option<&str> = None;
-        for &i in &visible {
-            if let Some(sec) = st.items[i].section {
-                if Some(sec) != last {
-                    n += 1;
-                    last = Some(sec);
-                }
+fn draw_panel(f: &mut ratatui::Frame, panel: &Panel, max_bottom: u16) {
+    // Hitung tinggi: judul, kosong, pencarian, baris, kosong, footer.
+    let mut headers = 0usize;
+    let mut last: Option<&str> = None;
+    for it in &panel.items {
+        if let Some(sec) = it.section {
+            if Some(sec) != last {
+                headers += 1;
+                last = Some(sec);
             }
         }
-        n
-    };
+    }
+    let mut content = 1 + 1; // judul + kosong
+    if panel.search.is_some() {
+        content += 2; // pencarian + kosong
+    }
+    content += headers + panel.items.len();
+    content += 1 + 1; // kosong + footer
 
-    // judul, kosong, search, kosong, baris, kosong, footer = 7 + padding 2
-    let content_h = (visible.len() + headers + 9) as u16;
-    let area = popup_rect(f.size(), content_h);
+    let area = popup_rect(f.size(), content as u16, max_bottom);
     f.render_widget(Clear, area);
-    // Isi latar panel per sel agar tampak satu blok, bukan baris bergaris.
+
+    // Latar penuh supaya panel tampak satu blok.
     {
         let buf = f.buffer_mut();
         for y in area.top()..area.bottom() {
             for x in area.left()..area.right() {
-                buf.get_mut(x, y).set_bg(PANEL);
+                let cell = buf.get_mut(x, y);
+                // Kosongkan simbol juga: latar saja tidak menghapus karakter
+                // border kotak prompt yang berada di bawah panel.
+                cell.set_symbol(" ");
+                cell.set_bg(PANEL_BG);
             }
         }
     }
 
-    // Sisakan satu kolom agar karakter terakhir tidak terpotong di tepi.
     let inner_w = area.width.saturating_sub(5) as usize;
     let mut lines: Vec<Line> = Vec::new();
 
     // Judul + esc
-    let pad = inner_w.saturating_sub(" Settings".len() + 3 + 1);
+    let pad = inner_w.saturating_sub(panel.title.chars().count() + 4);
     lines.push(Line::from(vec![
-        Span::styled(" Settings", Style::default().fg(theme::TEXT)),
-        Span::raw(" ".repeat(pad)),
-        Span::styled("esc", Style::default().fg(theme::DIM)),
+        Span::styled(
+            panel.title.clone(),
+            Style::default().fg(theme::TEXT).bg(PANEL_BG),
+        ),
+        Span::styled(" ".repeat(pad), Style::default().bg(PANEL_BG)),
+        Span::styled("esc", Style::default().fg(theme::DIM).bg(PANEL_BG)),
     ]));
-    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(" ", Style::default().bg(PANEL_BG))));
 
     // Pencarian
-    if st.search.is_empty() {
+    if let Some(q) = &panel.search {
+        let text = if q.is_empty() {
+            " Search".to_string()
+        } else {
+            format!(" {q}")
+        };
+        let color = if q.is_empty() { theme::DIM } else { theme::TEXT };
         lines.push(Line::from(Span::styled(
-            " Search",
-            Style::default().fg(theme::DIM),
+            text,
+            Style::default().fg(color).bg(PANEL_BG),
         )));
-    } else {
-        lines.push(Line::from(Span::styled(
-            format!(" {}", st.search),
-            Style::default().fg(theme::TEXT),
-        )));
+        lines.push(Line::from(Span::styled(" ", Style::default().bg(PANEL_BG))));
     }
-    lines.push(Line::from(""));
 
     // Baris
-    let selected_item = visible.get(st.sel).copied();
     let mut last_section: Option<&str> = None;
-    for &i in &visible {
-        let it = &st.items[i];
+    for (i, it) in panel.items.iter().enumerate() {
         if let Some(sec) = it.section {
             if Some(sec) != last_section {
                 lines.push(Line::from(Span::styled(
                     format!(" {sec}"),
-                    Style::default().fg(PURPLE),
+                    Style::default().fg(PANEL_SECTION).bg(PANEL_BG),
                 )));
                 last_section = Some(sec);
             }
         }
-        let is_sel = selected_item == Some(i);
+        let is_sel = panel.sel == Some(i);
+        let (row_style, val_style) = if is_sel {
+            (
+                Style::default().fg(Color::Black).bg(PANEL_SEL),
+                Style::default().fg(Color::Black).bg(PANEL_SEL),
+            )
+        } else {
+            (
+                Style::default().fg(theme::TEXT).bg(PANEL_BG),
+                Style::default().fg(theme::DIM).bg(PANEL_BG),
+            )
+        };
         let label = format!(" {} {}", if is_sel { "•" } else { " " }, it.label);
         let val = format!("{} ", it.value);
         let gap = inner_w.saturating_sub(label.chars().count() + val.chars().count() + 1);
-        let style = if is_sel {
-            Style::default().fg(Color::Black).bg(SEL_BG)
-        } else {
-            Style::default().fg(theme::TEXT)
-        };
-        let val_style = if is_sel {
-            Style::default().fg(Color::Black).bg(SEL_BG)
-        } else {
-            Style::default().fg(theme::DIM)
-        };
         lines.push(Line::from(vec![
-            Span::styled(label, style),
-            Span::styled(" ".repeat(gap), style),
+            Span::styled(label, row_style),
+            Span::styled(" ".repeat(gap), row_style),
             Span::styled(val, val_style),
         ]));
     }
 
-    lines.push(Line::from(""));
-    let mut foot = vec![
-        Span::styled(" ←/→ ", Style::default().fg(theme::ACCENT)),
-        Span::styled("ubah   ", Style::default().fg(theme::DIM)),
-        Span::styled("enter ", Style::default().fg(theme::ACCENT)),
-        Span::styled("buka   ", Style::default().fg(theme::DIM)),
-        Span::styled("esc ", Style::default().fg(theme::ACCENT)),
-        Span::styled("tutup", Style::default().fg(theme::DIM)),
-    ];
-    if st.items.is_empty() {
-        foot = vec![Span::styled(" tidak ada pengaturan", Style::default().fg(theme::DIM))];
+    // Footer
+    lines.push(Line::from(Span::styled(" ", Style::default().bg(PANEL_BG))));
+    let mut foot: Vec<Span> = vec![Span::styled(" ", Style::default().bg(PANEL_BG))];
+    for (k, d) in &panel.footer {
+        foot.push(Span::styled(
+            format!("{k} "),
+            Style::default().fg(theme::ACCENT).bg(PANEL_BG),
+        ));
+        foot.push(Span::styled(
+            format!("{d}   "),
+            Style::default().fg(theme::DIM).bg(PANEL_BG),
+        ));
     }
     lines.push(Line::from(foot));
 
-    let _ = config;
-    // Setiap baris dipad sampai lebar penuh dengan latar panel, agar blok
-    // tampak rata dan bukan bergaris-garis.
+    // Pad setiap baris agar latar rata.
     let filled: Vec<Line> = lines
         .into_iter()
         .map(|line| {
@@ -694,7 +689,7 @@ fn draw_settings(f: &mut ratatui::Frame, st: &SettingsState, config: &AppConfig)
             if w < inner_w {
                 spans.push(Span::styled(
                     " ".repeat(inner_w - w),
-                    Style::default().fg(theme::TEXT).bg(PANEL),
+                    Style::default().fg(theme::TEXT).bg(PANEL_BG),
                 ));
             }
             Line::from(spans)
@@ -710,6 +705,55 @@ fn draw_settings(f: &mut ratatui::Frame, st: &SettingsState, config: &AppConfig)
             height: area.height.saturating_sub(2),
         },
     );
+}
+
+fn panel_help() -> Panel {
+    let rows = [
+        ("enter", "kirim prompt"),
+        ("shift+enter", "baris baru"),
+        ("@", "pilih berkas"),
+        ("/", "menu perintah"),
+        ("esc", "batalkan agen"),
+        ("pgup/pgdn", "gulir riwayat"),
+        ("f1", "bantuan"),
+        ("ctrl+c", "keluar"),
+    ];
+    Panel {
+        title: " Bantuan".to_string(),
+        search: None,
+        items: rows
+            .iter()
+            .map(|(k, v)| PanelItem {
+                section: None,
+                label: (*k).to_string(),
+                value: (*v).to_string(),
+            })
+            .collect(),
+        sel: None,
+        footer: vec![("esc", "tutup"), ("f1", "tutup")],
+    }
+}
+
+fn panel_settings(st: &SettingsState) -> Panel {
+    let visible = st.visible();
+    let items: Vec<PanelItem> = visible
+        .iter()
+        .map(|&i| {
+            let it = &st.items[i];
+            PanelItem {
+                section: it.section,
+                label: it.label.to_string(),
+                value: it.value.clone(),
+            }
+        })
+        .collect();
+    Panel {
+        title: " Settings".to_string(),
+        search: Some(st.search.clone()),
+        items,
+        sel: Some(st.sel),
+        footer: vec![("←/→", "ubah"), ("enter", "buka"), ("esc", "tutup")],
+    }
 }
 
 /// Tombol selama modal terbuka.
@@ -975,7 +1019,7 @@ async fn run_inner(
 
     loop {
         app.tick = app.tick.wrapping_add(1);
-        render(&app, &config, terminal)?;
+        render(&app, terminal)?;
 
         if app.quit {
             break;
