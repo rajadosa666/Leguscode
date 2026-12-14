@@ -192,7 +192,13 @@ jangan menjalankan perintah shell. Rancang langkah lalu jelaskan rencananya.",
                 .cloned()
                 .collect();
             let keep = MAX_MESSAGES.saturating_sub(system_messages.len());
-            let trimmed: Vec<Message> = other_messages.into_iter().rev().take(keep).rev().collect();
+            let mut trimmed: Vec<Message> =
+                other_messages.into_iter().rev().take(keep).rev().collect();
+            // Hasil tool tanpa pemanggil di depannya ditolak provider, jadi
+            // buang yang berada di awal jendela setelah pemotongan.
+            while trimmed.first().map(|m| m.role == "tool").unwrap_or(false) {
+                trimmed.remove(0);
+            }
             all_messages = system_messages.into_iter().chain(trimmed).collect();
         }
 

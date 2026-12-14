@@ -18,6 +18,7 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::Terminal;
 use std::io;
 use std::path::PathBuf;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -370,13 +371,15 @@ struct App {
     tick: u64,
     scroll_back: u16,
     usage: Usage,
-    pending_permission: Option<(String, tokio::sync::oneshot::Sender<bool>)>,
+    pending_permission: VecDeque<(String, tokio::sync::oneshot::Sender<bool>)>,
     popup: Option<Popup>,
     modals: Vec<Modal>,
     animations: bool,
     mode: AgentMode,
     /// Waktu mulai permintaan yang sedang berjalan.
     started: Option<std::time::Instant>,
+    /// Sesi milik permintaan yang sedang berjalan.
+    run_session: Option<String>,
     /// Sidebar sesi di kiri.
     sidebar: bool,
     accent_idx: usize,
@@ -413,12 +416,13 @@ impl App {
             tick: 0,
             scroll_back: 0,
             usage: Usage::default(),
-            pending_permission: None,
+            pending_permission: VecDeque::new(),
             popup: None,
             modals: Vec::new(),
             animations: true,
             mode: AgentMode::Build,
             started: None,
+            run_session: None,
             sidebar: true,
             accent_idx: 0,
             sessions: Vec::new(),
@@ -615,20 +619,9 @@ fn render(app: &App, terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> R
 
         // ── Kotak prompt ─────────────────────────────────────────────────
         let box_area = parts[1];
-        let permission = app.pending_permission.is_some();
+        let permission = !app.pending_permission.is_empty();
 
-        let first = if permission {
-            let cmd = app
-                .pending_permission
-                .as_ref()
-                .map(|(c, _)| c.as_str())
-                .unwrap_or("");
-            Line::from(vec![
-                Span::styled("Jalankan? ", Style::default().fg(theme::WARN)),
-                Span::styled(cmd.to_string(), Style::default().fg(theme::TEXT)),
-                Span::styled("   [y] izin  [n] tolak", Style::default().fg(theme::DIM)),
-            ])
-        } else if app.input.is_empty() {
+        let first = if app.input.is_empty() {
             Line::from(Span::styled(
                 "Ask anything…  \"ringkas isi folder ini\"",
                 Style::default().fg(theme::DIM),
@@ -766,7 +759,7 @@ fn render(app: &App, terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> R
         }
 
         // ── Izin shell juga memakai panel ───────────────────────────────
-        if let Some((cmd, _)) = &app.pending_permission {
+        if let Some((cmd, _)) = app.pending_permission.front() {
             let panel = Panel {
                 title: " Izin shell".to_string(),
                 search: None,
@@ -1681,6 +1674,10 @@ fn render_sidebar(f: &mut ratatui::Frame, app: &App, area: Rect) {
 
 /// Buka sesi: ganti id dan muat riwayatnya ke layar.
 fn open_session(app: &mut App, id: &str, store: &SessionStore) {
+    if app.running {
+        app.push("info", "tunggu agen selesai sebelum berpindah sesi");
+        return;
+    }
     app.session_id = id.to_string();
     app.items.clear();
     app.partial.clear();
@@ -1931,7 +1928,7 @@ async fn run_inner(
                     }
                 }
                 UiEvent::Permission { command, reply } => {
-                    app.pending_permission = Some((command, reply));
+                    app.pending_permission.push_back((command, reply));
                 }
                 UiEvent::Error(e) => {
                     app.status = e;
@@ -1940,9 +1937,18 @@ async fn run_inner(
                 }
                 UiEvent::Messages(msgs) => {
                     let elapsed = app.started.take().map(|t| t.elapsed());
+                    // Simpan ke sesi asal permintaan, bukan sesi yang sedang
+                    // dibuka (pengguna bisa berpindah saat agen berjalan).
+                    let sid = app
+                        .run_session
+                        .take()
+                        .unwrap_or_else(|| app.session_id.clone());
+                    let same = sid == app.session_id;
                     for m in &msgs {
-                        let _ = sessions.add_message(&app.session_id, &m.role, &m.content);
-                        app.push(&m.role, &m.content);
+                        let _ = sessions.add_message(&sid, &m.role, &m.content);
+                        if same {
+                            app.push(&m.role, &m.content);
+                        }
                     }
                     if let Some(d) = elapsed {
                         if let Some(it) =
@@ -1959,7 +1965,9 @@ async fn run_inner(
                     app.status = "ready".to_string();
                     app.partial.clear();
                     app.scroll_back = 0;
-                    refresh_sessions(&mut app, &sessions);
+                    if same {
+                        refresh_sessions(&mut app, &sessions);
+                    }
                 }
             }
         }
@@ -1982,7 +1990,7 @@ fn handle_key(
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
 
     // Izin shell lebih dulu.
-    if let Some((_, reply)) = app.pending_permission.take() {
+    if let Some((_, reply)) = app.pending_permission.pop_front() {
         let allow = matches!(key.code, KeyCode::Char('y') | KeyCode::Char('Y'));
         let _ = reply.send(allow);
         app.status = "thinking…".to_string();
@@ -2015,6 +2023,8 @@ fn handle_key(
                     h.abort();
                 }
                 app.running = false;
+                app.started = None;
+                app.run_session = None;
                 app.status = "dibatalkan".to_string();
                 app.partial.clear();
             }
@@ -2090,6 +2100,9 @@ fn handle_mouse(
     sessions: &mut SessionStore,
 ) {
     use crossterm::event::{MouseButton, MouseEventKind};
+    if !app.modals.is_empty() {
+        return;
+    }
     match me.kind {
         MouseEventKind::ScrollUp => {
             app.scroll_back = app.scroll_back.saturating_add(3);
@@ -2223,6 +2236,9 @@ fn run_command(app: &mut App, sessions: &mut SessionStore, registry: &Arc<Provid
                 app.push("info", &format!("provider aktif: {}", app.provider));
             } else if registry.get(arg).is_some() {
                 app.provider = arg.to_string();
+                if let Some(p) = config.provider(arg) {
+                    app.model = p.model.clone();
+                }
                 app.push("info", &format!("provider diganti ke {arg}"));
             } else {
                 app.push("info", &format!("provider '{arg}' tidak dikenal"));
@@ -2279,6 +2295,7 @@ fn send_prompt(
     let _ = sessions.add_message(&app.session_id, "user", &prompt);
 
     app.started = Some(std::time::Instant::now());
+    app.run_session = Some(app.session_id.clone());
     app.running = true;
     app.status = "thinking…".to_string();
     app.partial.clear();
