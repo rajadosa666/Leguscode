@@ -6,7 +6,7 @@ use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
-use legus_config::AppConfig;
+use legus_config::{AppConfig, ProviderConfig, ProviderType};
 use legus_provider::{Message, ProviderRegistry, Usage};
 use legus_runtime::{default_tool_registry, run_agent, UiEvent};
 use legus_session::SessionStore;
@@ -61,6 +61,100 @@ enum SettingAction {
     MaxIter,
     ModelPicker,
     ToggleAnim,
+    AddProvider,
+    DeleteProvider,
+}
+
+/// Form tambah/ubah provider.
+struct ProviderForm {
+    original: Option<String>,
+    fields: Vec<String>,
+    type_idx: usize,
+    field: usize,
+    error: Option<String>,
+}
+
+impl ProviderForm {
+    fn new(existing: Option<(&String, &legus_config::ProviderConfig)>) -> Self {
+        match existing {
+            Some((name, cfg)) => Self {
+                original: Some(name.clone()),
+                fields: vec![
+                    name.clone(),
+                    String::new(),
+                    cfg.base_url.clone().unwrap_or_default(),
+                    cfg.api_key.clone().unwrap_or_default(),
+                    cfg.model.clone(),
+                    cfg.timeout_secs.map(|t| t.to_string()).unwrap_or_default(),
+                ],
+                type_idx: match cfg.r#type {
+                    legus_config::ProviderType::Anthropic => 1,
+                    _ => 0,
+                },
+                field: 0,
+                error: None,
+            },
+            None => Self {
+                original: None,
+                fields: vec![
+                    String::new(),
+                    String::new(),
+                    "https://".to_string(),
+                    String::new(),
+                    String::new(),
+                    "60".to_string(),
+                ],
+                type_idx: 0,
+                field: 0,
+                error: None,
+            },
+        }
+    }
+
+    fn labels() -> [&'static str; 6] {
+        ["Nama", "Tipe", "base_url", "api_key", "Model", "Timeout"]
+    }
+
+    fn type_name(&self) -> &'static str {
+        if self.type_idx == 1 {
+            "Anthropic"
+        } else {
+            "OpenAICompatible"
+        }
+    }
+
+    fn value_of(&self, i: usize) -> String {
+        match i {
+            1 => self.type_name().to_string(),
+            3 => mask_key(&self.fields[3]),
+            _ => self.fields[i].clone(),
+        }
+    }
+}
+
+/// Tampilkan kunci secara tersamar: 4 karakter awal dan 4 akhir saja.
+fn mask_key(key: &str) -> String {
+    let n = key.chars().count();
+    if n == 0 {
+        return String::new();
+    }
+    if n <= 10 {
+        return "•".repeat(n);
+    }
+    let head: String = key.chars().take(4).collect();
+    let tail: String = key.chars().skip(n - 4).collect();
+    format!("{head}••••{tail}")
+}
+
+/// Popup konfirmasi sederhana.
+struct Confirm {
+    message: String,
+    action: ConfirmAction,
+}
+
+#[derive(Clone)]
+enum ConfirmAction {
+    DeleteProvider(String),
 }
 
 struct SettingsState {
@@ -92,6 +186,18 @@ impl SettingsState {
                 label: "Default",
                 value: default,
                 action: SettingAction::CycleDefault,
+            },
+            SettingItem {
+                section: None,
+                label: "+ Tambah provider",
+                value: String::new(),
+                action: SettingAction::AddProvider,
+            },
+            SettingItem {
+                section: None,
+                label: "- Hapus provider aktif",
+                value: String::new(),
+                action: SettingAction::DeleteProvider,
             },
             SettingItem {
                 section: Some("Umum"),
@@ -129,6 +235,8 @@ impl SettingsState {
 enum Modal {
     Help,
     Settings(SettingsState),
+    ProviderForm(Box<ProviderForm>),
+    Confirm(Confirm),
 }
 
 struct Popup {
@@ -498,6 +606,7 @@ fn render(app: &App, terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> R
                 search: Some(String::new()),
                 items,
                 sel: Some(popup.selected),
+                note: None,
                 footer,
             };
             draw_panel(f, &panel, parts[1].y);
@@ -514,6 +623,7 @@ fn render(app: &App, terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> R
                     value: String::new(),
                 }],
                 sel: None,
+                note: None,
                 footer: vec![("y", "izinkan"), ("n", "tolak")],
             };
             draw_panel(f, &panel, parts[1].y);
@@ -521,8 +631,12 @@ fn render(app: &App, terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> R
 
         // ── Modal di atas segalanya ─────────────────────────────────────
         match app.modals.last() {
-            Some(Modal::Help) => draw_panel(f, &panel_help(), f.size().height),
-            Some(Modal::Settings(st)) => draw_panel(f, &panel_settings(st), f.size().height),
+            Some(Modal::Help) => draw_panel(f, &panel_help(), parts[1].y),
+            Some(Modal::Settings(st)) => draw_panel(f, &panel_settings(st), parts[1].y),
+            Some(Modal::ProviderForm(form)) => {
+                draw_panel(f, &panel_provider_form(form), parts[1].y)
+            }
+            Some(Modal::Confirm(c)) => draw_panel(f, &panel_confirm(c), parts[1].y),
             None => {}
         }
     })?;
@@ -544,6 +658,7 @@ struct Panel {
     search: Option<String>,
     items: Vec<PanelItem>,
     sel: Option<usize>,
+    note: Option<String>,
     footer: Vec<(&'static str, &'static str)>,
 }
 
@@ -582,6 +697,9 @@ fn draw_panel(f: &mut ratatui::Frame, panel: &Panel, max_bottom: u16) {
         content += 2; // pencarian + kosong
     }
     content += headers + panel.items.len();
+    if panel.note.is_some() {
+        content += 2; // catatan + kosong
+    }
     content += 1 + 1; // kosong + footer
 
     let area = popup_rect(f.size(), content as u16, max_bottom);
@@ -665,6 +783,15 @@ fn draw_panel(f: &mut ratatui::Frame, panel: &Panel, max_bottom: u16) {
         ]));
     }
 
+    // Catatan/galat
+    if let Some(note) = &panel.note {
+        lines.push(Line::from(Span::styled(
+            format!(" {note}"),
+            Style::default().fg(theme::WARN).bg(PANEL_BG),
+        )));
+        lines.push(Line::from(Span::styled(" ", Style::default().bg(PANEL_BG))));
+    }
+
     // Footer
     lines.push(Line::from(Span::styled(" ", Style::default().bg(PANEL_BG))));
     let mut foot: Vec<Span> = vec![Span::styled(" ", Style::default().bg(PANEL_BG))];
@@ -707,6 +834,51 @@ fn draw_panel(f: &mut ratatui::Frame, panel: &Panel, max_bottom: u16) {
     );
 }
 
+fn panel_provider_form(form: &ProviderForm) -> Panel {
+    let labels = ProviderForm::labels();
+    let items: Vec<PanelItem> = labels
+        .iter()
+        .enumerate()
+        .map(|(i, l)| PanelItem {
+            section: if i == 0 { Some("Detail") } else { None },
+            label: (*l).to_string(),
+            value: form.value_of(i),
+        })
+        .collect();
+    Panel {
+        title: if form.original.is_some() {
+            " Ubah provider".to_string()
+        } else {
+            " Provider baru".to_string()
+        },
+        search: None,
+        items,
+        sel: Some(form.field),
+        note: form.error.clone(),
+        footer: vec![
+            ("tab", "pindah"),
+            ("←/→", "tipe"),
+            ("enter", "simpan"),
+            ("esc", "batal"),
+        ],
+    }
+}
+
+fn panel_confirm(c: &Confirm) -> Panel {
+    Panel {
+        title: " Konfirmasi".to_string(),
+        search: None,
+        items: vec![PanelItem {
+            section: None,
+            label: c.message.clone(),
+            value: String::new(),
+        }],
+        sel: None,
+        note: None,
+        footer: vec![("y", "ya"), ("n", "batal")],
+    }
+}
+
 fn panel_help() -> Panel {
     let rows = [
         ("enter", "kirim prompt"),
@@ -730,6 +902,7 @@ fn panel_help() -> Panel {
             })
             .collect(),
         sel: None,
+        note: None,
         footer: vec![("esc", "tutup"), ("f1", "tutup")],
     }
 }
@@ -752,6 +925,7 @@ fn panel_settings(st: &SettingsState) -> Panel {
         search: Some(st.search.clone()),
         items,
         sel: Some(st.sel),
+        note: None,
         footer: vec![("←/→", "ubah"), ("enter", "buka"), ("esc", "tutup")],
     }
 }
@@ -764,10 +938,12 @@ fn handle_modal(
     app: &mut App,
     key: crossterm::event::KeyEvent,
     config: &mut AppConfig,
-    registry: &Arc<ProviderRegistry>,
+    registry: &mut Arc<ProviderRegistry>,
 ) {
     let Some(mut modal) = app.modals.pop() else { return };
     let mut keep = true;
+    let mut reopen: Option<Modal> = None;
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
 
     match &mut modal {
         Modal::Help => {
@@ -792,16 +968,70 @@ fn handle_modal(
                 let dir = if key.code == KeyCode::Right { 1 } else { -1 };
                 apply_change(app, st, dir, config, registry);
             }
-            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Char(c) if !ctrl => {
                 st.search.push(c);
                 st.sel = 0;
             }
+            KeyCode::Enter => {
+                let visible = st.visible();
+                if let Some(&idx) = visible.get(st.sel) {
+                    match st.items[idx].action {
+                        SettingAction::AddProvider => {
+                            reopen = Some(Modal::ProviderForm(Box::new(ProviderForm::new(None))));
+                        }
+                        SettingAction::DeleteProvider => {
+                            reopen = Some(Modal::Confirm(Confirm {
+                                message: format!("Hapus provider {}?", app.provider),
+                                action: ConfirmAction::DeleteProvider(app.provider.clone()),
+                            }));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        },
+        Modal::ProviderForm(form) => match key.code {
+            KeyCode::Esc => keep = false,
+            KeyCode::Tab => form.field = (form.field + 1) % 6,
+            KeyCode::BackTab => form.field = (form.field + 5) % 6,
+            KeyCode::Left | KeyCode::Right if form.field == 1 => {
+                form.type_idx = 1 - form.type_idx;
+            }
+            KeyCode::Backspace => {
+                if form.field != 1 {
+                    form.fields[form.field].pop();
+                }
+            }
+            KeyCode::Char(c) if !ctrl && form.field != 1 => {
+                form.fields[form.field].push(c);
+            }
+            KeyCode::Enter => match save_provider(app, form, config, registry) {
+                Ok(()) => {
+                    keep = false;
+                    reopen = Some(Modal::Settings(SettingsState::build(app, config)));
+                }
+                Err(e) => form.error = Some(e),
+            },
+            _ => {}
+        },
+        Modal::Confirm(c) => match key.code {
+            KeyCode::Char('y') | KeyCode::Char('Y') => {
+                let ConfirmAction::DeleteProvider(name) = c.action.clone();
+                let _ = delete_provider(app, &name, config, registry);
+                keep = false;
+                reopen = Some(Modal::Settings(SettingsState::build(app, config)));
+            }
+            KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => keep = false,
             _ => {}
         },
     }
 
     if keep {
         app.modals.push(modal);
+    }
+    if let Some(m) = reopen {
+        app.modals.push(m);
     }
 }
 
@@ -811,7 +1041,7 @@ fn apply_change(
     st: &mut SettingsState,
     dir: i32,
     config: &mut AppConfig,
-    registry: &Arc<ProviderRegistry>,
+    registry: &mut Arc<ProviderRegistry>,
 ) {
     let visible = st.visible();
     let Some(&idx) = visible.get(st.sel) else { return };
@@ -862,8 +1092,95 @@ fn apply_change(
             app.animations = !app.animations;
             st.items[idx].value = if app.animations { "on" } else { "off" }.to_string();
         }
-        SettingAction::ModelPicker => {}
+        SettingAction::ModelPicker | SettingAction::AddProvider | SettingAction::DeleteProvider => {}
     }
+}
+
+/// Simpan provider dari form. Registry dibangun ulang agar langsung dipakai.
+fn save_provider(
+    app: &mut App,
+    form: &ProviderForm,
+    config: &mut AppConfig,
+    registry: &mut Arc<ProviderRegistry>,
+) -> Result<(), String> {
+    let name = form.fields[0].trim().to_string();
+    if name.is_empty() {
+        return Err("Nama wajib diisi".to_string());
+    }
+    if name.chars().any(char::is_whitespace) {
+        return Err("Nama tidak boleh mengandung spasi".to_string());
+    }
+    let base = form.fields[2].trim().to_string();
+    if !base.starts_with("http") {
+        return Err("base_url harus diawali http".to_string());
+    }
+    let model = form.fields[4].trim().to_string();
+    if model.is_empty() {
+        return Err("Model wajib diisi".to_string());
+    }
+    let timeout = if form.fields[5].trim().is_empty() {
+        None
+    } else {
+        match form.fields[5].trim().parse::<u64>() {
+            Ok(v) => Some(v),
+            Err(_) => return Err("Timeout harus berupa angka".to_string()),
+        }
+    };
+
+    let cfg = ProviderConfig {
+        r#type: if form.type_idx == 1 {
+            ProviderType::Anthropic
+        } else {
+            ProviderType::OpenAICompatible
+        },
+        base_url: Some(base),
+        api_key: Some(form.fields[3].clone()),
+        model: model.clone(),
+        timeout_secs: timeout,
+        price_in: None,
+        price_out: None,
+    };
+
+    if let Some(orig) = &form.original {
+        if orig != &name {
+            config.providers.remove(orig);
+        }
+    }
+    config.providers.insert(name.clone(), cfg);
+    config.save().map_err(|e| e.to_string())?;
+    *registry = Arc::new(ProviderRegistry::from_config(config).map_err(|e| e.to_string())?);
+
+    app.provider = name;
+    app.model = model;
+    Ok(())
+}
+
+/// Hapus provider beserta pemilihan default yang menunjuk ke sana.
+fn delete_provider(
+    app: &mut App,
+    name: &str,
+    config: &mut AppConfig,
+    registry: &mut Arc<ProviderRegistry>,
+) -> Result<(), String> {
+    if config.providers.len() <= 1 {
+        return Err("Harus tersisa minimal satu provider".to_string());
+    }
+    config.providers.remove(name);
+    if config.default_provider.as_deref() == Some(name) {
+        config.default_provider = config.providers.keys().next().cloned();
+    }
+    config.save().map_err(|e| e.to_string())?;
+    *registry = Arc::new(ProviderRegistry::from_config(config).map_err(|e| e.to_string())?);
+
+    if app.provider == name {
+        if let Some(next) = config.providers.keys().next().cloned() {
+            if let Some(p) = config.provider(&next) {
+                app.model = p.model.clone();
+            }
+            app.provider = next;
+        }
+    }
+    Ok(())
 }
 
 /// Bungkus teks per kata agar setiap baris muat, termasuk baris berspasi.
@@ -988,7 +1305,7 @@ async fn run_inner(
     session_id: Option<&str>,
 ) -> Result<()> {
     let mut config = AppConfig::load().context("Gagal memuat konfigurasi")?;
-    let registry = Arc::new(
+    let mut registry = Arc::new(
         ProviderRegistry::from_config(&config).context("Gagal menginisialisasi provider")?,
     );
     let mut sessions =
@@ -1030,7 +1347,7 @@ async fn run_inner(
                 if key.kind != KeyEventKind::Press {
                     continue;
                 }
-                handle_key(&mut app, key, &tx, &registry, &mut config, &tools, &mut sessions);
+                handle_key(&mut app, key, &tx, &mut registry, &mut config, &tools, &mut sessions);
             }
         }
 
@@ -1069,7 +1386,7 @@ fn handle_key(
     app: &mut App,
     key: crossterm::event::KeyEvent,
     tx: &mpsc::UnboundedSender<UiEvent>,
-    registry: &Arc<ProviderRegistry>,
+    registry: &mut Arc<ProviderRegistry>,
     config: &mut AppConfig,
     tools: &Arc<legus_tools::ToolRegistry>,
     sessions: &mut SessionStore,
@@ -1116,14 +1433,14 @@ fn handle_key(
         KeyCode::Enter => {
             if app.popup.is_some() {
                 if accept_popup(app) {
-                    run_command(app, sessions, registry, config);
+                    run_command(app, sessions, &*registry, config);
                 }
             } else if app.running {
                 // Jangan kirim saat agen berjalan.
             } else if app.input.trim_start().starts_with('/') {
-                run_command(app, sessions, registry, config);
+                run_command(app, sessions, &*registry, config);
             } else if !app.input.trim().is_empty() {
-                send_prompt(app, tx, registry, config, tools, sessions);
+                send_prompt(app, tx, &*registry, config, tools, sessions);
             }
         }
         KeyCode::Tab => {
