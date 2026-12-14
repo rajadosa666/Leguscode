@@ -110,6 +110,7 @@ legus -p groq --continue
 #   /                      menu perintah
 #   esc                    batalkan agen yang berjalan
 #   pgup / pgdn / home / end   gulir riwayat
+#   f1                     bantuan
 #   ctrl+c                 keluar
 
 # kelola sesi

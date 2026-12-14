@@ -46,6 +46,11 @@ enum PopupKind {
     File,
 }
 
+/// Lapisan modal. Ditumpuk, `esc` menutup satu lapis.
+enum Modal {
+    Help,
+}
+
 struct Popup {
     kind: PopupKind,
     items: Vec<String>,
@@ -70,6 +75,7 @@ struct App {
     usage: Usage,
     pending_permission: Option<(String, tokio::sync::oneshot::Sender<bool>)>,
     popup: Option<Popup>,
+    modals: Vec<Modal>,
     task: Option<JoinHandle<()>>,
     quit: bool,
 }
@@ -103,6 +109,7 @@ impl App {
             usage: Usage::default(),
             pending_permission: None,
             popup: None,
+            modals: Vec::new(),
             task: None,
             quit: false,
         }
@@ -390,7 +397,9 @@ fn render(app: &App, terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> R
                 Span::styled("/ ", Style::default().fg(theme::ACCENT)),
                 Span::styled("commands   ", Style::default().fg(theme::DIM)),
                 Span::styled("esc ", Style::default().fg(theme::ACCENT)),
-                Span::styled("cancel", Style::default().fg(theme::DIM)),
+                Span::styled("cancel   ", Style::default().fg(theme::DIM)),
+                Span::styled("F1 ", Style::default().fg(theme::ACCENT)),
+                Span::styled("help", Style::default().fg(theme::DIM)),
             ]))
             .alignment(ratatui::layout::Alignment::Right),
             parts[2],
@@ -413,8 +422,68 @@ fn render(app: &App, terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> R
             ])),
             outer[1],
         );
+
+        // ── Modal di atas segalanya ─────────────────────────────────────
+        if !app.modals.is_empty() {
+            render_modal(f, app);
+        }
     })?;
     Ok(())
+}
+
+/// Kotak popup di tengah layar.
+fn popup_rect(area: Rect, content_h: u16) -> Rect {
+    let w = area.width.saturating_sub(8).min(72);
+    let h = (content_h + 2).min(area.height.saturating_sub(4));
+    Rect {
+        x: area.x + area.width.saturating_sub(w) / 2,
+        y: area.y + area.height.saturating_sub(h) / 2,
+        width: w,
+        height: h,
+    }
+}
+
+/// Isi popup bantuan.
+fn help_lines() -> Vec<Line<'static>> {
+    let row = |k: &str, d: &str| {
+        Line::from(vec![
+            Span::styled(format!(" {k:<10}"), Style::default().fg(theme::ACCENT)),
+            Span::styled(d.to_string(), Style::default().fg(theme::TEXT)),
+        ])
+    };
+    vec![
+        row("enter", "kirim prompt"),
+        row("shift+ent", "baris baru"),
+        row("@", "pilih berkas"),
+        row("/", "menu perintah"),
+        row("esc", "batalkan agen yang berjalan"),
+        row("pgup/pgdn", "gulir riwayat"),
+        row("f1", "bantuan ini"),
+        row("ctrl+c", "keluar"),
+        Line::from(""),
+        Line::from(Span::styled(
+            " tekan esc atau f1 untuk menutup",
+            Style::default().fg(theme::DIM),
+        )),
+    ]
+}
+
+fn render_modal(f: &mut ratatui::Frame, app: &App) {
+    let Some(modal) = app.modals.last() else { return };
+    let (title, lines) = match modal {
+        Modal::Help => (" bantuan ", help_lines()),
+    };
+    let area = popup_rect(f.size(), lines.len() as u16);
+    f.render_widget(Clear, area);
+    f.render_widget(
+        Paragraph::new(lines).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(theme::ACCENT))
+                .title(title),
+        ),
+        area,
+    );
 }
 
 /// Bungkus teks per kata agar setiap baris muat, termasuk baris berspasi.
@@ -636,7 +705,23 @@ fn handle_key(
         return;
     }
 
+    // Popup mengambil alih seluruh tombol selama terbuka.
+    if !app.modals.is_empty() {
+        match key.code {
+            KeyCode::Esc => {
+                app.modals.pop();
+            }
+            KeyCode::F(1) => {
+                // F1 menutup bantuan bila sedang terbuka.
+                app.modals.pop();
+            }
+            _ => {}
+        }
+        return;
+    }
+
     match key.code {
+        KeyCode::F(1) => app.modals.push(Modal::Help),
         KeyCode::Char('c') if ctrl => app.quit = true,
         KeyCode::Char('d') if ctrl => app.quit = true,
         KeyCode::Esc => {

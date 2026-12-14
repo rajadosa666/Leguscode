@@ -58,19 +58,54 @@ impl Default for AppConfig {
     }
 }
 
+/// Nama berkas konfigurasi di direktori kerja.
+pub const CONFIG_FILE: &str = "legus.json";
+
 impl AppConfig {
     /// Muat konfigurasi dari berkas `legus.json` di direktori kerja, jika ada.
     pub fn load() -> Result<Self> {
-        let config_path = PathBuf::from("legus.json");
-        if config_path.exists() {
-            let content = std::fs::read_to_string(&config_path)
-                .with_context(|| format!("Gagal membaca berkas konfigurasi {:?}", config_path))?;
-            let config: AppConfig = serde_json::from_str(&content)
-                .with_context(|| format!("Gagal menguraikan berkas konfigurasi {:?}", config_path))?;
-            Ok(config)
-        } else {
-            Ok(Self::default())
+        Self::load_from(&PathBuf::from(CONFIG_FILE))
+    }
+
+    /// Muat dari jalur tertentu (dipakai pengujian).
+    pub fn load_from(path: &PathBuf) -> Result<Self> {
+        if !path.exists() {
+            return Ok(Self::default());
         }
+        let content = std::fs::read_to_string(path)
+            .with_context(|| format!("Gagal membaca berkas konfigurasi {path:?}"))?;
+        serde_json::from_str(&content)
+            .with_context(|| format!("Gagal menguraikan berkas konfigurasi {path:?}"))
+    }
+
+    /// Tulis konfigurasi ke `legus.json` secara atomik.
+    ///
+    /// Ditulis ke berkas sementara lalu diganti, supaya konfigurasi lama tidak
+    /// rusak bila proses berhenti di tengah penulisan. Berkas berisi API key,
+    /// jadi izinnya dibatasi 0600.
+    pub fn save(&self) -> Result<()> {
+        self.save_to(&PathBuf::from(CONFIG_FILE))
+    }
+
+    /// Simpan ke jalur tertentu (dipakai pengujian).
+    pub fn save_to(&self, path: &PathBuf) -> Result<()> {
+        let json = serde_json::to_string_pretty(self).context("Gagal serialisasi konfigurasi")?;
+        let tmp = path.with_extension("json.tmp");
+
+        std::fs::write(&tmp, &json).with_context(|| format!("Gagal menulis {tmp:?}"))?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
+
+        // `rename` tidak menimpa berkas yang sudah ada di Windows.
+        if std::fs::rename(&tmp, path).is_err() {
+            let _ = std::fs::remove_file(path);
+            std::fs::rename(&tmp, path).with_context(|| format!("Gagal mengganti {path:?}"))?;
+        }
+        Ok(())
     }
 
     /// Dapatkan konfigurasi provider dengan nama tertentu.
@@ -94,6 +129,41 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_save_and_load_roundtrip() {
+        let path = PathBuf::from("cfg_roundtrip_test.json");
+        let _ = std::fs::remove_file(&path);
+
+        let mut providers = HashMap::new();
+        providers.insert(
+            "groq".to_string(),
+            ProviderConfig {
+                r#type: ProviderType::OpenAICompatible,
+                base_url: Some("https://api.groq.com/openai/v1".to_string()),
+                api_key: Some("gsk_test".to_string()),
+                model: "openai/gpt-oss-120b".to_string(),
+                timeout_secs: Some(30),
+                price_in: None,
+                price_out: None,
+            },
+        );
+        let cfg = AppConfig {
+            providers,
+            default_provider: Some("groq".to_string()),
+            max_iterations: Some(7),
+        };
+        cfg.save_to(&path).unwrap();
+
+        let back = AppConfig::load_from(&path).unwrap();
+        assert_eq!(back.default_provider.as_deref(), Some("groq"));
+        assert_eq!(back.max_iterations(), 7);
+        let p = back.provider("groq").unwrap();
+        assert_eq!(p.model, "openai/gpt-oss-120b");
+        assert_eq!(p.timeout_secs, Some(30));
+
+        let _ = std::fs::remove_file(&path);
+    }
 
     #[test]
     fn test_default_config_when_no_file() {
