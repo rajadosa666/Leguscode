@@ -12,9 +12,9 @@ use legus_runtime::{default_tool_registry, run_agent, UiEvent};
 use legus_session::SessionStore;
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use ratatui::Terminal;
 use std::io;
 use std::path::PathBuf;
@@ -26,20 +26,13 @@ use uuid::Uuid;
 
 mod art;
 
-/// Palet mengikuti referensi: hijau lumut, oranye bata, latar hampir hitam.
+/// Palet minimal: putih, abu, satu aksen biru.
 mod theme {
     use ratatui::style::Color;
-    pub const ACCENT: Color = Color::Rgb(217, 119, 66); // oranye bata
-    pub const ORANGE: Color = Color::Rgb(217, 119, 66);
-    pub const ORANGE_DIM: Color = Color::Rgb(107, 63, 38);
-    pub const GREEN: Color = Color::Rgb(106, 168, 79);
-    pub const GREEN_DIM: Color = Color::Rgb(61, 92, 56);
-    pub const USER: Color = Color::Rgb(230, 230, 230);
-    pub const AGENT: Color = Color::Rgb(106, 168, 79);
-    pub const TOOL: Color = Color::Rgb(138, 138, 138);
-    pub const DIM: Color = Color::Rgb(138, 138, 138);
+    pub const ACCENT: Color = Color::Rgb(110, 168, 254);
     pub const TEXT: Color = Color::Rgb(230, 230, 230);
-    pub const WARN: Color = Color::Rgb(217, 119, 66);
+    pub const DIM: Color = Color::Rgb(122, 122, 122);
+    pub const WARN: Color = Color::Rgb(229, 192, 123);
 }
 
 /// Satu baris percakapan yang sudah selesai.
@@ -66,9 +59,9 @@ struct App {
     provider: String,
     model: String,
     tools: usize,
-    max_iter: usize,
     session_id: String,
     cwd: String,
+    cwd_tail: String,
     status: String,
     partial: String,
     running: bool,
@@ -82,16 +75,15 @@ struct App {
 }
 
 impl App {
-    fn new(provider: &str, model: &str, session_id: &str, tools: usize, max_iter: usize) -> Self {
-        let cwd = std::env::current_dir()
-            .map(|p| {
-                let s = p.to_string_lossy().to_string();
-                match s.rfind('/') {
-                    Some(i) if s.len() > 28 => format!("…{}", &s[i..]),
-                    _ => s,
-                }
-            })
-            .unwrap_or_else(|_| ".".to_string());
+    fn new(provider: &str, model: &str, session_id: &str, tools: usize) -> Self {
+        let dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let cwd_tail = dir
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| ".".to_string());
+        let cwd = dir
+            .to_string_lossy()
+            .to_string();
 
         Self {
             items: Vec::new(),
@@ -100,9 +92,9 @@ impl App {
             provider: provider.to_string(),
             model: model.to_string(),
             tools,
-            max_iter,
             session_id: session_id.to_string(),
             cwd,
+            cwd_tail,
             status: "ready".to_string(),
             partial: String::new(),
             running: false,
@@ -199,55 +191,6 @@ fn scroll_offset(line_count: usize, view_h: usize, back: u16) -> u16 {
     (max_scroll - back) as u16
 }
 
-/// Format inline sederhana: **tebal** dan `kode`.
-fn styled_spans(text: &str, base: Style) -> Vec<Span<'static>> {
-    let mut spans: Vec<Span<'static>> = Vec::new();
-    let mut buf = String::new();
-    let mut chars = text.chars().peekable();
-    let bold = Style::default().fg(theme::TEXT).add_modifier(Modifier::BOLD);
-    let code = Style::default().fg(theme::TOOL);
-
-    while let Some(c) = chars.next() {
-        if c == '*' && chars.peek() == Some(&'*') {
-            chars.next();
-            if !buf.is_empty() {
-                spans.push(Span::styled(std::mem::take(&mut buf), base));
-            }
-            // Kumpulkan sampai ** penutup.
-            let mut inner = String::new();
-            while let Some(ch) = chars.next() {
-                if ch == '*' && chars.peek() == Some(&'*') {
-                    chars.next();
-                    break;
-                }
-                inner.push(ch);
-            }
-            spans.push(Span::styled(inner, bold));
-        } else if c == '`' {
-            if !buf.is_empty() {
-                spans.push(Span::styled(std::mem::take(&mut buf), base));
-            }
-            let mut inner = String::new();
-            for ch in chars.by_ref() {
-                if ch == '`' {
-                    break;
-                }
-                inner.push(ch);
-            }
-            spans.push(Span::styled(inner, code));
-        } else {
-            buf.push(c);
-        }
-    }
-    if !buf.is_empty() {
-        spans.push(Span::styled(buf, base));
-    }
-    if spans.is_empty() {
-        spans.push(Span::styled(String::new(), base));
-    }
-    spans
-}
-
 /// Daftar berkas untuk penyelesaian `@`, dibatasi agar tidak lambat.
 fn file_candidates() -> Vec<String> {
     const SKIP: [&str; 6] = ["target/", ".git/", "node_modules/", ".harness/", ".legus/", "dist/"];
@@ -281,256 +224,200 @@ const COMMANDS: [(&str, &str); 7] = [
     ("/quit", "keluar"),
 ];
 
+/// Lebar kolom konten, dipusatkan seperti referensi.
+fn column(area: Rect) -> Rect {
+    let w = area.width.saturating_sub(6).min(76);
+    let x = area.x + area.width.saturating_sub(w) / 2;
+    Rect {
+        x,
+        y: area.y,
+        width: w,
+        height: area.height,
+    }
+}
+
 fn render(app: &App, terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<()> {
     terminal.draw(|f| {
-        let home = app.items.is_empty() && !app.running;
-        let popup_h = app
-            .popup
-            .as_ref()
-            .map(|p| (p.items.len().min(7) as u16) + 2)
-            .unwrap_or(0);
-
-        let mut spec = vec![
-            Constraint::Length(1),       // header
-            Constraint::Min(6),          // isi
-            Constraint::Length(popup_h), // popup
-            Constraint::Length(4),       // kotak prompt
-        ];
-        if home {
-            spec.push(Constraint::Length(1)); // shortcut
-            spec.push(Constraint::Length(1)); // tip
-        }
-        spec.push(Constraint::Length(1)); // status
-
-        let chunks = Layout::default()
+        let full = f.size();
+        let outer = Layout::default()
             .direction(Direction::Vertical)
-            .constraints(spec)
-            .split(f.size());
+            .constraints([Constraint::Min(6), Constraint::Length(1)])
+            .split(full);
 
-        let idx_input = if home { 3 } else { 3 };
-        let idx_shortcut = if home { Some(4) } else { None };
-        let idx_tip = if home { Some(5) } else { None };
-        let idx_status = if home { 6 } else { 4 };
+        let col = column(outer[0]);
+        let parts = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Min(3),     // isi
+                Constraint::Length(4),  // kotak prompt
+                Constraint::Length(1),  // hint
+            ])
+            .split(col);
 
-        // ── Header: tiga titik + judul tengah ────────────────────────────
-        let title = format!("legus · {}", app.cwd);
-        let width = chunks[0].width as usize;
-        let dots = 5usize;
-        let pad = width
-            .saturating_sub(title.chars().count())
-            .saturating_sub(dots)
-            / 2;
-        f.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled("● ", Style::default().fg(theme::ORANGE_DIM)),
-                Span::styled("● ", Style::default().fg(theme::ORANGE)),
-                Span::styled("●", Style::default().fg(theme::GREEN)),
-                Span::raw(" ".repeat(pad)),
-                Span::styled(title, Style::default().fg(theme::DIM)),
-            ])),
-            chunks[0],
-        );
+        let home = app.items.is_empty() && !app.running;
 
-        // ── Isi: hero saat kosong, percakapan saat sudah ada pesan ───────
-        let area = chunks[1];
+        // ── Isi: wordmark saat kosong, percakapan setelah ada pesan ──────
         if home {
-            render_stars(f, area);
-            render_hero(f, area);
+            let mut lines = if col.width as usize >= art::LOGO_W + 2 && parts[0].height >= 8 {
+                art::logo()
+            } else {
+                vec![art::compact_logo()]
+            };
+            let top = (parts[0].height as usize).saturating_sub(lines.len()) / 2;
+            let mut all: Vec<Line> = vec![Line::from(""); top];
+            all.append(&mut lines);
+            f.render_widget(
+                Paragraph::new(all).alignment(ratatui::layout::Alignment::Center),
+                parts[0],
+            );
         } else {
-            render_chat(f, app, area);
+            render_chat(f, app, parts[0]);
         }
 
-        // ── Popup ────────────────────────────────────────────────────────
+        // ── Popup @ dan / ────────────────────────────────────────────────
         if let Some(popup) = &app.popup {
-            let zone = chunks[2];
-            if zone.height > 0 {
-                let area = Rect {
-                    x: zone.x + 2,
-                    y: zone.y.saturating_sub(zone.height),
-                    width: zone.width.saturating_sub(4).min(70),
-                    height: zone.height,
-                };
-                f.render_widget(Clear, area);
-                let title = match popup.kind {
-                    PopupKind::Command => " perintah ",
-                    PopupKind::File => " berkas ",
-                };
-                let rows: Vec<Line> = popup
-                    .items
-                    .iter()
-                    .enumerate()
-                    .map(|(i, it)| {
-                        let style = if i == popup.selected {
-                            Style::default().fg(Color::Black).bg(theme::ACCENT)
-                        } else {
-                            Style::default().fg(theme::TEXT)
-                        };
-                        let label = match popup.kind {
-                            PopupKind::Command => COMMANDS
-                                .iter()
-                                .find(|(c, _)| c == it)
-                                .map(|(c, d)| format!("{c}  {d}"))
-                                .unwrap_or_else(|| it.clone()),
-                            PopupKind::File => it.clone(),
-                        };
-                        Line::from(Span::styled(format!(" {label} "), style))
-                    })
-                    .collect();
-                f.render_widget(
-                    Paragraph::new(rows).block(
-                        Block::default()
-                            .borders(Borders::ALL)
-                            .border_type(BorderType::Rounded)
-                            .border_style(Style::default().fg(theme::DIM))
-                            .title(title),
-                    ),
-                    area,
-                );
-            }
+            let h = (popup.items.len().min(6) as u16) + 2;
+            let area = Rect {
+                x: parts[1].x,
+                y: parts[1].y.saturating_sub(h),
+                width: parts[1].width,
+                height: h,
+            };
+            f.render_widget(Clear, area);
+            let rows: Vec<Line> = popup
+                .items
+                .iter()
+                .enumerate()
+                .map(|(i, it)| {
+                    let style = if i == popup.selected {
+                        Style::default().fg(Color::Black).bg(theme::ACCENT)
+                    } else {
+                        Style::default().fg(theme::TEXT)
+                    };
+                    let label = match popup.kind {
+                        PopupKind::Command => COMMANDS
+                            .iter()
+                            .find(|(c, _)| c == it)
+                            .map(|(c, d)| format!("{c}  {d}"))
+                            .unwrap_or_else(|| it.clone()),
+                        PopupKind::File => it.clone(),
+                    };
+                    Line::from(Span::styled(format!(" {label} "), style))
+                })
+                .collect();
+            f.render_widget(
+                Paragraph::new(rows).block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(theme::DIM)),
+                ),
+                area,
+            );
         }
 
         // ── Kotak prompt ─────────────────────────────────────────────────
-        render_prompt_box(f, app, chunks[idx_input]);
+        let box_area = parts[1];
+        let permission = app.pending_permission.is_some();
 
-        // ── Shortcut dan tip (hanya di layar awal) ───────────────────────
-        if let Some(i) = idx_shortcut {
-            f.render_widget(
-                Paragraph::new(Line::from(vec![
-                    Span::styled(" / ", Style::default().fg(theme::ORANGE)),
-                    Span::styled("perintah   ", Style::default().fg(theme::DIM)),
-                    Span::styled("↑ ", Style::default().fg(theme::ORANGE)),
-                    Span::styled("riwayat   ", Style::default().fg(theme::DIM)),
-                    Span::styled("/keys ", Style::default().fg(theme::ORANGE)),
-                    Span::styled("tombol ", Style::default().fg(theme::DIM)),
-                ]))
-                .alignment(ratatui::layout::Alignment::Right),
-                chunks[i],
+        let first = if permission {
+            let cmd = app
+                .pending_permission
+                .as_ref()
+                .map(|(c, _)| c.as_str())
+                .unwrap_or("");
+            Line::from(vec![
+                Span::styled("Jalankan? ", Style::default().fg(theme::WARN)),
+                Span::styled(cmd.to_string(), Style::default().fg(theme::TEXT)),
+                Span::styled("   [y] izin  [n] tolak", Style::default().fg(theme::DIM)),
+            ])
+        } else if app.input.is_empty() {
+            Line::from(Span::styled(
+                "Ask anything…  \"ringkas isi folder ini\"",
+                Style::default().fg(theme::DIM),
+            ))
+        } else {
+            Line::from(Span::styled(
+                app.input.lines().next().unwrap_or("").to_string(),
+                Style::default().fg(theme::TEXT),
+            ))
+        };
+
+        let meta = Line::from(vec![
+            Span::styled("legus", Style::default().fg(theme::ACCENT)),
+            Span::styled(format!("  {}", app.model), Style::default().fg(theme::TEXT)),
+            Span::styled(
+                format!("  {}", app.provider),
+                Style::default().fg(theme::DIM),
+            ),
+        ]);
+
+        f.render_widget(
+            Paragraph::new(vec![first, meta]).block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(theme::DIM)),
+            ),
+            box_area,
+        );
+
+        // Aksen biru di tepi kiri kotak.
+        {
+            let buf = f.buffer_mut();
+            for y in box_area.top()..box_area.bottom() {
+                let cell = buf.get_mut(box_area.x, y);
+                cell.set_style(Style::default().fg(if permission {
+                    theme::WARN
+                } else {
+                    theme::ACCENT
+                }));
+            }
+        }
+
+        if !permission && app.popup.is_none() {
+            let before = &app.input[..app.cursor.min(app.input.len())];
+            let col_off = before.rsplit('\n').next().map(|s| s.chars().count()).unwrap_or(0) as u16;
+            f.set_cursor(
+                box_area.x + 1 + col_off.min(box_area.width.saturating_sub(2)),
+                box_area.y + 1,
             );
         }
-        if let Some(i) = idx_tip {
-            f.render_widget(
-                Paragraph::new(Line::from(vec![
-                    Span::styled("● ", Style::default().fg(theme::ORANGE)),
-                    Span::styled("Tip ", Style::default().fg(theme::TEXT)),
-                    Span::styled(
-                        "/status ",
-                        Style::default()
-                            .fg(theme::TEXT)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        "tampilkan provider, tool, sesi, dan token",
-                        Style::default().fg(theme::DIM),
-                    ),
-                ]))
-                .alignment(ratatui::layout::Alignment::Center),
-                chunks[i],
-            );
-        }
+
+        // ── Hint di bawah kotak ──────────────────────────────────────────
+        f.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled("@ ", Style::default().fg(theme::ACCENT)),
+                Span::styled("files   ", Style::default().fg(theme::DIM)),
+                Span::styled("/ ", Style::default().fg(theme::ACCENT)),
+                Span::styled("commands   ", Style::default().fg(theme::DIM)),
+                Span::styled("esc ", Style::default().fg(theme::ACCENT)),
+                Span::styled("cancel", Style::default().fg(theme::DIM)),
+            ]))
+            .alignment(ratatui::layout::Alignment::Right),
+            parts[2],
+        );
 
         // ── Status bar ───────────────────────────────────────────────────
-        let left = format!(
-            " {}  ·  connected to {}  ·  v{}",
-            app.cwd,
-            app.provider,
-            env!("CARGO_PKG_VERSION")
+        let left = format!(" ~/{}   ● {} tools   /status", app.cwd_tail, app.tools);
+        let right = format!(
+            "v{}   {} tok ",
+            env!("CARGO_PKG_VERSION"),
+            app.usage.total()
         );
-        let right = format!("{} tok · {} ", app.usage.total(), app.status);
-        let width = chunks[idx_status].width as usize;
+        let width = outer[1].width as usize;
         let pad = width.saturating_sub(left.chars().count() + right.chars().count());
         f.render_widget(
             Paragraph::new(Line::from(vec![
                 Span::styled(left, Style::default().fg(theme::DIM)),
                 Span::raw(" ".repeat(pad)),
-                Span::styled(
-                    right,
-                    Style::default().fg(if app.running {
-                        theme::ACCENT
-                    } else {
-                        theme::DIM
-                    }),
-                ),
+                Span::styled(right, Style::default().fg(theme::DIM)),
             ])),
-            chunks[idx_status],
+            outer[1],
         );
     })?;
     Ok(())
 }
 
-/// Butir latar samar di seluruh area.
-fn render_stars(f: &mut ratatui::Frame, area: Rect) {
-    let mut lines: Vec<Line> = Vec::with_capacity(area.height as usize);
-    for y in 0..area.height {
-        let mut spans: Vec<Span> = Vec::new();
-        for x in 0..area.width {
-            match art::star_at(x, y) {
-                Some((c, color)) => spans.push(Span::styled(c.to_string(), Style::default().fg(color))),
-                None => spans.push(Span::raw(" ")),
-            }
-        }
-        lines.push(Line::from(spans));
-    }
-    f.render_widget(
-        Paragraph::new(lines).alignment(ratatui::layout::Alignment::Left),
-        area,
-    );
-}
-
-/// Hero: wordmark, pemisah, label TERMINAL, dan garis oranye.
-/// Semua baris dibuat selebar mungkin agar Alignment::Center tidak bergeser.
-fn render_hero(f: &mut ratatui::Frame, area: Rect) {
-    const RIGHT_W: usize = 19; // "  │   T E R M I N A L"
-    let block_w = art::LOGO_W + RIGHT_W;
-    let wide = area.width as usize >= block_w + 4 && area.height >= 10;
-
-    let mut lines: Vec<Line> = Vec::new();
-    if wide {
-        for (i, mut line) in art::logo().into_iter().enumerate() {
-            if i == 2 {
-                line.spans.push(Span::styled(
-                    "  │   ",
-                    Style::default().fg(theme::ORANGE_DIM),
-                ));
-                line.spans.push(Span::styled(
-                    "T E R M I N A L",
-                    Style::default().fg(theme::DIM),
-                ));
-            } else {
-                line.spans.push(Span::raw(" ".repeat(RIGHT_W)));
-            }
-            lines.push(line);
-        }
-        // Garis tipis dengan blok kecil di ujung kiri, seperti referensi.
-        lines.push(Line::from(vec![
-            Span::styled("▄".to_string(), Style::default().fg(theme::ORANGE)),
-            Span::styled(
-                "─".repeat(block_w.saturating_sub(1)),
-                Style::default().fg(theme::ORANGE),
-            ),
-        ]));
-    } else {
-        lines.push(art::compact_logo());
-        lines.push(Line::from(Span::styled(
-            "─".repeat(art::LOGO_W.min(area.width as usize)),
-            Style::default().fg(theme::ORANGE),
-        )));
-    }
-
-    // Paskan tengah secara vertikal.
-    let top = (area.height as usize).saturating_sub(lines.len()) / 2;
-    let mut all: Vec<Line> = Vec::with_capacity(top + lines.len());
-    for _ in 0..top {
-        all.push(Line::from(""));
-    }
-    all.extend(lines);
-
-    f.render_widget(
-        Paragraph::new(all).alignment(ratatui::layout::Alignment::Center),
-        area,
-    );
-}
-
-/// Percakapan: label peran kecil, isi dibungkus, output tool diringkas.
+/// Percakapan di dalam kolom: label peran redup, isi terang.
 fn render_chat(f: &mut ratatui::Frame, app: &App, area: Rect) {
     let mut lines: Vec<Line> = Vec::new();
     for item in &app.items {
@@ -538,19 +425,19 @@ fn render_chat(f: &mut ratatui::Frame, app: &App, area: Rect) {
             continue;
         }
         let (label, color) = match item.role.as_str() {
-            "user" => ("you", theme::USER),
-            "assistant" => ("legus", theme::AGENT),
-            "tool" => ("tool", theme::TOOL),
+            "user" => ("you", theme::TEXT),
+            "assistant" => ("legus", theme::ACCENT),
+            "tool" => ("tool", theme::DIM),
             _ => ("info", theme::DIM),
         };
         lines.push(Line::from(Span::styled(
             label,
-            Style::default().fg(color).add_modifier(Modifier::BOLD),
+            Style::default().fg(color),
         )));
 
         let body: Vec<&str> = item.text.lines().collect();
         let shown = if item.role == "tool" {
-            body.len().min(6)
+            body.len().min(5)
         } else {
             body.len()
         };
@@ -560,7 +447,7 @@ fn render_chat(f: &mut ratatui::Frame, app: &App, area: Rect) {
             } else {
                 Style::default().fg(theme::TEXT)
             };
-            lines.push(Line::from(styled_spans(l, style)));
+            lines.push(Line::from(Span::styled(l.to_string(), style)));
         }
         if body.len() > shown {
             lines.push(Line::from(Span::styled(
@@ -574,15 +461,14 @@ fn render_chat(f: &mut ratatui::Frame, app: &App, area: Rect) {
     if !app.partial.is_empty() {
         lines.push(Line::from(Span::styled(
             "legus",
-            Style::default().fg(theme::AGENT).add_modifier(Modifier::BOLD),
+            Style::default().fg(theme::ACCENT),
         )));
         for l in app.partial.lines() {
-            lines.push(Line::from(styled_spans(l, Style::default().fg(theme::TEXT))));
+            lines.push(Line::from(Span::styled(
+                l.to_string(),
+                Style::default().fg(theme::TEXT),
+            )));
         }
-        lines.push(Line::from(Span::styled(
-            "▌",
-            Style::default().fg(theme::AGENT),
-        )));
     }
 
     let para = Paragraph::new(lines).wrap(Wrap { trim: false });
@@ -591,79 +477,6 @@ fn render_chat(f: &mut ratatui::Frame, app: &App, area: Rect) {
     f.render_widget(para.scroll((scroll, 0)), area);
 }
 
-/// Kotak prompt: border oranye, baris input, lalu baris meta.
-fn render_prompt_box(f: &mut ratatui::Frame, app: &App, area: Rect) {
-    let permission = app.pending_permission.is_some();
-    let border = if permission {
-        theme::WARN
-    } else if app.running {
-        theme::ORANGE_DIM
-    } else {
-        theme::ORANGE
-    };
-
-    let input_line: Line = if permission {
-        let cmd = app
-            .pending_permission
-            .as_ref()
-            .map(|(c, _)| c.as_str())
-            .unwrap_or("");
-        Line::from(vec![
-            Span::styled("jalan? ", Style::default().fg(theme::WARN)),
-            Span::styled(cmd.to_string(), Style::default().fg(theme::TEXT)),
-            Span::styled("   [y] izin  [n] tolak", Style::default().fg(theme::DIM)),
-        ])
-    } else if app.input.is_empty() {
-        Line::from(Span::styled(
-            "describe a task…  \"ringkas isi folder ini\"",
-            Style::default().fg(theme::DIM),
-        ))
-    } else {
-        let first = app.input.lines().next().unwrap_or("");
-        Line::from(Span::styled(
-            first.to_string(),
-            Style::default().fg(theme::TEXT),
-        ))
-    };
-
-    let inner_w = area.width.saturating_sub(2) as usize;
-    let left = format!(" {} · {} tools · {}", app.provider, app.tools, short_id(&app.session_id));
-    let right = format!("max_iter {} · stream ", app.max_iter);
-    let pad = inner_w.saturating_sub(left.chars().count() + right.chars().count());
-    let meta = Line::from(vec![
-        Span::styled(left, Style::default().fg(theme::GREEN)),
-        Span::raw(" ".repeat(pad)),
-        Span::styled(right, Style::default().fg(theme::DIM)),
-    ]);
-
-    f.render_widget(
-        Paragraph::new(vec![input_line, meta]).block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(border)),
-        ),
-        area,
-    );
-
-    if !permission && app.popup.is_none() {
-        let before = &app.input[..app.cursor.min(app.input.len())];
-        let row = before.matches('\n').count() as u16;
-        let col = before.rsplit('\n').next().map(|s| s.chars().count()).unwrap_or(0) as u16;
-        f.set_cursor(
-            area.x + 1 + col.min(area.width.saturating_sub(2)),
-            area.y + 1 + row.min(1),
-        );
-    }
-}
-
-fn short_id(id: &str) -> String {
-    if id.len() > 6 {
-        id[id.len() - 6..].to_string()
-    } else {
-        id.to_string()
-    }
-}
 
 
 
@@ -709,13 +522,7 @@ async fn run_inner(
         .unwrap_or_else(|| Uuid::new_v4().to_string());
     sessions.ensure_session(&sid)?;
 
-    let mut app = App::new(
-        &pname,
-        &model,
-        &sid,
-        tools.list().len(),
-        config.max_iterations(),
-    );
+    let mut app = App::new(&pname, &model, &sid, tools.list().len());
     for m in sessions.get_messages(&sid)? {
         if m.role != "tool" {
             app.push(&m.role, &m.content);
@@ -1095,12 +902,4 @@ mod tests {
         assert_eq!(scroll_offset(100, 20, u16::MAX), 0);
     }
 
-    #[test]
-    fn test_styled_spans_handles_bold_and_code() {
-        let spans = styled_spans("halo **dunia** dan `kode`", Style::default());
-        let text: String = spans.iter().map(|s| s.content.to_string()).collect();
-        assert!(text.contains("dunia"));
-        assert!(text.contains("kode"));
-        assert!(!text.contains("**"));
-    }
 }

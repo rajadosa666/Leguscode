@@ -17,9 +17,9 @@ CLI agent coding berbahasa Rust. Satu agent loop, banyak provider LLM.
 - Hitung token (dan biaya bila `price_in`/`price_out` diisi)
 - `legus sessions` mengelola riwayat; `--continue` melanjutkan sesi terakhir
 - Riwayat percakapan disimpan di SQLite (`legus.db`)
-- TUI interaktif bergaya editor: wordmark LEGUS, kotak prompt dengan baris meta,
-  header path/provider/sesi, autocomplete `@berkas`, menu `/perintah`, `/status`,
-  input multi-baris, dan streaming teks
+- TUI minimal: wordmark, satu kotak prompt dengan baris meta, kolom chat selebar
+  kotak, hint `@`/`/`/`esc`, status bar, autocomplete `@berkas`, menu `/perintah`,
+  `/status`, input multi-baris, dan streaming teks
 - Provider: OpenAI-compatible (OpenAI, Groq, OpenRouter, Ollama, NVIDIA, dll.) dan Anthropic
 
 ## Instalasi
@@ -104,7 +104,7 @@ legus undo
 legus
 legus -p groq --continue
 
-# Layar awal menampilkan wordmark LEGUS, kotak prompt, dan baris tip.
+# Layar awal: wordmark legus, kotak prompt, hint, dan status bar.
 #   ketik prompt, Enter kirim
 #   shift+enter / ctrl+j   baris baru
 #   @                      pilih berkas (autocomplete)
