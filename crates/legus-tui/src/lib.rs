@@ -14,7 +14,7 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::Terminal;
 use std::io;
 use std::path::PathBuf;
@@ -417,61 +417,98 @@ fn render(app: &App, terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> R
     Ok(())
 }
 
-/// Percakapan di dalam kolom: label peran redup, isi terang.
+/// Bungkus teks per kata agar setiap baris muat, termasuk baris berspasi.
+fn wrap_text(text: &str, avail: usize) -> Vec<String> {
+    let avail = avail.max(8);
+    let mut out: Vec<String> = Vec::new();
+    for line in text.lines() {
+        if line.chars().count() <= avail {
+            out.push(line.to_string());
+            continue;
+        }
+        let mut cur = String::new();
+        for word in line.split_whitespace() {
+            let extra = if cur.is_empty() { 0 } else { 1 };
+            if cur.chars().count() + extra + word.chars().count() <= avail {
+                if extra == 1 {
+                    cur.push(' ');
+                }
+                cur.push_str(word);
+            } else {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+                cur.push_str(word);
+            }
+        }
+        if !cur.is_empty() {
+            out.push(cur);
+        }
+    }
+    if out.is_empty() {
+        out.push(String::new());
+    }
+    out
+}
+
+/// Percakapan: prompt user ditandai balok biru di kiri, jawaban polos.
 fn render_chat(f: &mut ratatui::Frame, app: &App, area: Rect) {
+    let width = area.width as usize;
+    let indent = 2usize;
+    let avail = width.saturating_sub(indent);
     let mut lines: Vec<Line> = Vec::new();
+
     for item in &app.items {
         if item.role == "assistant" && item.text.trim().is_empty() {
             continue;
         }
-        let (label, color) = match item.role.as_str() {
-            "user" => ("you", theme::TEXT),
-            "assistant" => ("legus", theme::ACCENT),
-            "tool" => ("tool", theme::DIM),
-            _ => ("info", theme::DIM),
-        };
-        lines.push(Line::from(Span::styled(
-            label,
-            Style::default().fg(color),
-        )));
 
-        let body: Vec<&str> = item.text.lines().collect();
-        let shown = if item.role == "tool" {
-            body.len().min(5)
-        } else {
-            body.len()
+        let (style, marked) = match item.role.as_str() {
+            "tool" => (Style::default().fg(theme::DIM), false),
+            "info" => (Style::default().fg(theme::DIM), false),
+            _ => (Style::default().fg(theme::TEXT), true),
         };
-        for l in &body[..shown] {
-            let style = if item.role == "tool" {
-                Style::default().fg(theme::DIM)
+
+        let is_user = item.role == "user";
+        let shown: Vec<String> = if item.role == "tool" {
+            wrap_text(&item.text, avail).into_iter().take(5).collect()
+        } else {
+            wrap_text(&item.text, avail)
+        };
+
+        for (i, line) in shown.iter().enumerate() {
+            if is_user {
+                // Balok biru hanya di baris pertama blok agar tidak berulang.
+                if i == 0 {
+                    lines.push(Line::from(vec![
+                        Span::styled("▌ ", Style::default().fg(theme::ACCENT)),
+                        Span::styled(line.clone(), style),
+                    ]));
+                } else {
+                    lines.push(Line::from(Span::styled(format!("  {line}"), style)));
+                }
+            } else if marked {
+                lines.push(Line::from(Span::styled(format!("  {line}"), style)));
             } else {
-                Style::default().fg(theme::TEXT)
-            };
-            lines.push(Line::from(Span::styled(l.to_string(), style)));
-        }
-        if body.len() > shown {
-            lines.push(Line::from(Span::styled(
-                format!("… {} baris lagi", body.len() - shown),
-                Style::default().fg(theme::DIM),
-            )));
+                lines.push(Line::from(vec![
+                    Span::styled("· ", Style::default().fg(theme::DIM)),
+                    Span::styled(line.clone(), style),
+                ]));
+            }
         }
         lines.push(Line::from(""));
     }
 
     if !app.partial.is_empty() {
-        lines.push(Line::from(Span::styled(
-            "legus",
-            Style::default().fg(theme::ACCENT),
-        )));
-        for l in app.partial.lines() {
+        for line in wrap_text(&app.partial, avail) {
             lines.push(Line::from(Span::styled(
-                l.to_string(),
+                format!("  {line}"),
                 Style::default().fg(theme::TEXT),
             )));
         }
     }
 
-    let para = Paragraph::new(lines).wrap(Wrap { trim: false });
+    let para = Paragraph::new(lines);
     let total = para.line_count(area.width);
     let scroll = scroll_offset(total, area.height as usize, app.scroll_back);
     f.render_widget(para.scroll((scroll, 0)), area);
@@ -871,6 +908,21 @@ mod tests {
         let out = new_messages_since(all, 2);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].content, "jawaban");
+    }
+
+    #[test]
+    fn test_wrap_text_breaks_long_lines() {
+        let out = wrap_text("kata satu dua tiga empat", 10);
+        assert!(out.len() > 1);
+        for line in &out {
+            assert!(line.chars().count() <= 10, "baris terlalu panjang: {line}");
+        }
+    }
+
+    #[test]
+    fn test_wrap_text_keeps_short_lines() {
+        let out = wrap_text("pendek", 20);
+        assert_eq!(out, vec!["pendek".to_string()]);
     }
 
     #[test]
