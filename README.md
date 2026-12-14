@@ -20,8 +20,10 @@ CLI agent coding berbahasa Rust. Satu agent loop, banyak provider LLM.
 - Mode plan (hanya membaca) dan build (boleh mengubah), `tab` di TUI atau
   `--plan` di CLI. Mode plan menolak write/edit/bash.
 - Konfirmasi izin sebelum write/edit/bash dari TUI, dengan panel `y/n`.
+- Render markdown ringan: **tebal**, `kode`, `# judul`, dan blok kode berpagar.
+- Setiap jawaban diberi stempel `HH:MM · durasi` di bawahnya.
 - Pengaturan di TUI: tambah/hapus provider, pilih model dari daftar provider,
-  ubah provider aktif, default, dan max iterasi. Semua menulis `legus.json`
+  ubah provider aktif, default, max iterasi, timeout, dan harga per provider. Semua menulis `legus.json`
   tanpa perlu restart.
 - TUI minimal: wordmark, satu kotak prompt, kolom chat selebar kotak.
   Prompt ditandai balok biru di kiri, jawaban model polos tanpa label peran.

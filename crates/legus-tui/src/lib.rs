@@ -39,6 +39,8 @@ mod theme {
 struct Item {
     role: String,
     text: String,
+    /// Baris redup di bawah pesan, misal "14:02 · 3.4s".
+    meta: Option<String>,
 }
 
 enum PopupKind {
@@ -86,6 +88,8 @@ impl ProviderForm {
                     cfg.api_key.clone().unwrap_or_default(),
                     cfg.model.clone(),
                     cfg.timeout_secs.map(|t| t.to_string()).unwrap_or_default(),
+                    cfg.price_in.map(|p| p.to_string()).unwrap_or_default(),
+                    cfg.price_out.map(|p| p.to_string()).unwrap_or_default(),
                 ],
                 type_idx: match cfg.r#type {
                     legus_config::ProviderType::Anthropic => 1,
@@ -103,6 +107,8 @@ impl ProviderForm {
                     String::new(),
                     String::new(),
                     "60".to_string(),
+                    String::new(),
+                    String::new(),
                 ],
                 type_idx: 0,
                 field: 0,
@@ -111,8 +117,17 @@ impl ProviderForm {
         }
     }
 
-    fn labels() -> [&'static str; 6] {
-        ["Nama", "Tipe", "base_url", "api_key", "Model", "Timeout"]
+    fn labels() -> [&'static str; 8] {
+        [
+            "Nama",
+            "Tipe",
+            "base_url",
+            "api_key",
+            "Model",
+            "Timeout",
+            "Harga masuk",
+            "Harga keluar",
+        ]
     }
 
     fn type_name(&self) -> &'static str {
@@ -287,6 +302,8 @@ struct App {
     modals: Vec<Modal>,
     animations: bool,
     mode: AgentMode,
+    /// Waktu mulai permintaan yang sedang berjalan.
+    started: Option<std::time::Instant>,
     task: Option<JoinHandle<()>>,
     quit: bool,
 }
@@ -323,6 +340,7 @@ impl App {
             modals: Vec::new(),
             animations: true,
             mode: AgentMode::Build,
+            started: None,
             task: None,
             quit: false,
         }
@@ -332,6 +350,7 @@ impl App {
         self.items.push(Item {
             role: role.to_string(),
             text: text.to_string(),
+            meta: None,
         });
     }
 
@@ -1071,8 +1090,8 @@ fn handle_modal(
         },
         Modal::ProviderForm(form) => match key.code {
             KeyCode::Esc => keep = false,
-            KeyCode::Tab => form.field = (form.field + 1) % 6,
-            KeyCode::BackTab => form.field = (form.field + 5) % 6,
+            KeyCode::Tab => form.field = (form.field + 1) % 8,
+            KeyCode::BackTab => form.field = (form.field + 7) % 8,
             KeyCode::Left | KeyCode::Right if form.field == 1 => {
                 form.type_idx = 1 - form.type_idx;
             }
@@ -1245,6 +1264,18 @@ fn save_provider(
         }
     };
 
+    let price = |raw: &str| -> Result<Option<f64>, String> {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            return Ok(None);
+        }
+        raw.parse::<f64>()
+            .map(Some)
+            .map_err(|_| "Harga harus berupa angka".to_string())
+    };
+    let price_in = price(&form.fields[6])?;
+    let price_out = price(&form.fields[7])?;
+
     let cfg = ProviderConfig {
         r#type: if form.type_idx == 1 {
             ProviderType::Anthropic
@@ -1255,8 +1286,8 @@ fn save_provider(
         api_key: Some(form.fields[3].clone()),
         model: model.clone(),
         timeout_secs: timeout,
-        price_in: None,
-        price_out: None,
+        price_in,
+        price_out,
     };
 
     if let Some(orig) = &form.original {
@@ -1321,6 +1352,72 @@ fn delete_provider(
     Ok(())
 }
 
+/// Jam UTC dalam bentuk HH:MM. Cukup untuk stempel waktu pesan.
+fn clock() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let h = (secs / 3600) % 24;
+    let m = (secs / 60) % 60;
+    format!("{h:02}:{m:02}")
+}
+
+/// Format inline sederhana: **tebal**, `kode`, dan # judul.
+fn inline_spans(text: &str, base: Style) -> Vec<Span<'static>> {
+    if let Some(rest) = text.strip_prefix("# ") {
+        return vec![Span::styled(
+            rest.to_string(),
+            base.add_modifier(ratatui::style::Modifier::BOLD),
+        )];
+    }
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut buf = String::new();
+    let mut chars = text.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        if c == '*' && chars.peek() == Some(&'*') {
+            chars.next();
+            if !buf.is_empty() {
+                spans.push(Span::styled(std::mem::take(&mut buf), base));
+            }
+            let mut inner = String::new();
+            while let Some(ch) = chars.next() {
+                if ch == '*' && chars.peek() == Some(&'*') {
+                    chars.next();
+                    break;
+                }
+                inner.push(ch);
+            }
+            spans.push(Span::styled(
+                inner,
+                base.add_modifier(ratatui::style::Modifier::BOLD),
+            ));
+        } else if c == '`' {
+            if !buf.is_empty() {
+                spans.push(Span::styled(std::mem::take(&mut buf), base));
+            }
+            let mut inner = String::new();
+            for ch in chars.by_ref() {
+                if ch == '`' {
+                    break;
+                }
+                inner.push(ch);
+            }
+            spans.push(Span::styled(inner, Style::default().fg(theme::WARN)));
+        } else {
+            buf.push(c);
+        }
+    }
+    if !buf.is_empty() {
+        spans.push(Span::styled(buf, base));
+    }
+    if spans.is_empty() {
+        spans.push(Span::styled(String::new(), base));
+    }
+    spans
+}
+
 /// Bungkus teks per kata agar setiap baris muat, termasuk baris berspasi.
 fn wrap_text(text: &str, avail: usize) -> Vec<String> {
     let avail = avail.max(8);
@@ -1366,49 +1463,62 @@ fn render_chat(f: &mut ratatui::Frame, app: &App, area: Rect) {
         if item.role == "assistant" && item.text.trim().is_empty() {
             continue;
         }
-
-        let (style, marked) = match item.role.as_str() {
-            "tool" => (Style::default().fg(theme::DIM), false),
-            "info" => (Style::default().fg(theme::DIM), false),
-            _ => (Style::default().fg(theme::TEXT), true),
+        let is_user = item.role == "user";
+        let is_plain = is_user || item.role == "assistant";
+        let base = if is_plain {
+            Style::default().fg(theme::TEXT)
+        } else {
+            Style::default().fg(theme::DIM)
         };
 
-        let is_user = item.role == "user";
         let shown: Vec<String> = if item.role == "tool" {
             wrap_text(&item.text, avail).into_iter().take(5).collect()
         } else {
             wrap_text(&item.text, avail)
         };
 
-        for (i, line) in shown.iter().enumerate() {
-            if is_user {
-                // Balok biru hanya di baris pertama blok agar tidak berulang.
-                if i == 0 {
-                    lines.push(Line::from(vec![
-                        Span::styled("▌ ", Style::default().fg(theme::ACCENT)),
-                        Span::styled(line.clone(), style),
-                    ]));
-                } else {
-                    lines.push(Line::from(Span::styled(format!("  {line}"), style)));
-                }
-            } else if marked {
-                lines.push(Line::from(Span::styled(format!("  {line}"), style)));
-            } else {
-                lines.push(Line::from(vec![
-                    Span::styled("· ", Style::default().fg(theme::DIM)),
-                    Span::styled(line.clone(), style),
-                ]));
+        let mut in_code = false;
+        let mut first = true;
+        for line in &shown {
+            if line.trim_start().starts_with("```") {
+                in_code = !in_code;
+                continue;
             }
+            let mut spans: Vec<Span> = Vec::new();
+            if is_user && first {
+                spans.push(Span::styled("▌ ", Style::default().fg(theme::ACCENT)));
+            } else {
+                spans.push(Span::raw("  "));
+            }
+            if in_code {
+                spans.push(Span::styled(
+                    line.clone(),
+                    Style::default().fg(theme::WARN),
+                ));
+            } else if is_plain {
+                spans.extend(inline_spans(line, base));
+            } else {
+                spans.push(Span::styled(line.clone(), base));
+            }
+            lines.push(Line::from(spans));
+            first = false;
+        }
+
+        if let Some(meta) = &item.meta {
+            lines.push(Line::from(Span::styled(
+                format!("  {meta}"),
+                Style::default().fg(theme::DIM),
+            )));
         }
         lines.push(Line::from(""));
     }
 
     if !app.partial.is_empty() {
         for line in wrap_text(&app.partial, avail) {
-            lines.push(Line::from(Span::styled(
-                format!("  {line}"),
-                Style::default().fg(theme::TEXT),
-            )));
+            lines.push(Line::from(vec![
+                Span::raw("  "),
+                Span::styled(line, Style::default().fg(theme::TEXT)),
+            ]));
         }
     }
 
@@ -1515,9 +1625,21 @@ async fn run_inner(
                     app.partial.clear();
                 }
                 UiEvent::Messages(msgs) => {
+                    let elapsed = app.started.take().map(|t| t.elapsed());
                     for m in &msgs {
                         let _ = sessions.add_message(&app.session_id, &m.role, &m.content);
                         app.push(&m.role, &m.content);
+                    }
+                    if let Some(d) = elapsed {
+                        if let Some(it) =
+                            app.items.iter_mut().rev().find(|i| i.role == "assistant")
+                        {
+                            it.meta = Some(format!(
+                                "{} · {:.1}s",
+                                clock(),
+                                d.as_secs_f64()
+                            ));
+                        }
                     }
                     app.running = false;
                     app.status = "ready".to_string();
@@ -1794,6 +1916,7 @@ fn send_prompt(
     app.push("user", &prompt);
     let _ = sessions.add_message(&app.session_id, "user", &prompt);
 
+    app.started = Some(std::time::Instant::now());
     app.running = true;
     app.status = "thinking…".to_string();
     app.partial.clear();
@@ -1855,6 +1978,23 @@ mod tests {
         let out = new_messages_since(all, 2);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].content, "jawaban");
+    }
+
+    #[test]
+    fn test_inline_spans_handles_bold_and_code() {
+        let spans = inline_spans("halo **dunia** dan `kode`", Style::default());
+        let text: String = spans.iter().map(|s| s.content.to_string()).collect();
+        assert!(text.contains("dunia"));
+        assert!(text.contains("kode"));
+        assert!(!text.contains("**"));
+        assert!(!text.contains('`'));
+    }
+
+    #[test]
+    fn test_clock_format() {
+        let c = clock();
+        assert_eq!(c.len(), 5);
+        assert_eq!(&c[2..3], ":");
     }
 
     #[test]
