@@ -40,6 +40,8 @@ pub enum UiEvent {
     Error(String),
     /// Pemakaian token kumulatif sejauh ini.
     Usage(Usage),
+    /// Hasil pengambilan daftar model dari provider.
+    Models(Result<Vec<String>, String>),
     /// Minta izin menjalankan perintah shell. TUI membalas lewat `reply`.
     Permission {
         command: String,

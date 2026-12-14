@@ -146,6 +146,26 @@ fn mask_key(key: &str) -> String {
     format!("{head}••••{tail}")
 }
 
+/// Pemilih model untuk satu provider.
+struct ModelPicker {
+    provider: String,
+    models: Vec<String>,
+    sel: usize,
+    loading: bool,
+    error: Option<String>,
+    manual: String,
+}
+
+impl ModelPicker {
+    fn filtered(&self) -> Vec<String> {
+        self.models
+            .iter()
+            .filter(|m| self.manual.is_empty() || m.contains(&self.manual))
+            .cloned()
+            .collect()
+    }
+}
+
 /// Popup konfirmasi sederhana.
 struct Confirm {
     message: String,
@@ -236,6 +256,7 @@ enum Modal {
     Help,
     Settings(SettingsState),
     ProviderForm(Box<ProviderForm>),
+    ModelPicker(Box<ModelPicker>),
     Confirm(Confirm),
 }
 
@@ -636,6 +657,7 @@ fn render(app: &App, terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> R
             Some(Modal::ProviderForm(form)) => {
                 draw_panel(f, &panel_provider_form(form), parts[1].y)
             }
+            Some(Modal::ModelPicker(mp)) => draw_panel(f, &panel_model_picker(mp), parts[1].y),
             Some(Modal::Confirm(c)) => draw_panel(f, &panel_confirm(c), parts[1].y),
             None => {}
         }
@@ -864,6 +886,31 @@ fn panel_provider_form(form: &ProviderForm) -> Panel {
     }
 }
 
+fn panel_model_picker(mp: &ModelPicker) -> Panel {
+    let items: Vec<PanelItem> = mp
+        .filtered()
+        .into_iter()
+        .map(|m| PanelItem {
+            section: None,
+            label: m,
+            value: String::new(),
+        })
+        .collect();
+    let note = if mp.loading {
+        Some("memuat daftar model…".to_string())
+    } else {
+        mp.error.clone()
+    };
+    Panel {
+        title: format!(" Model · {}", mp.provider),
+        search: Some(mp.manual.clone()),
+        items,
+        sel: Some(mp.sel),
+        note,
+        footer: vec![("enter", "pilih"), ("ketik", "cari"), ("esc", "batal")],
+    }
+}
+
 fn panel_confirm(c: &Confirm) -> Panel {
     Panel {
         title: " Konfirmasi".to_string(),
@@ -937,6 +984,7 @@ fn panel_settings(st: &SettingsState) -> Panel {
 fn handle_modal(
     app: &mut App,
     key: crossterm::event::KeyEvent,
+    tx: &mpsc::UnboundedSender<UiEvent>,
     config: &mut AppConfig,
     registry: &mut Arc<ProviderRegistry>,
 ) {
@@ -979,6 +1027,26 @@ fn handle_modal(
                         SettingAction::AddProvider => {
                             reopen = Some(Modal::ProviderForm(Box::new(ProviderForm::new(None))));
                         }
+                        SettingAction::ModelPicker => {
+                            let provider = app.provider.clone();
+                            if let Some(cfg) = config.provider(&provider).cloned() {
+                                reopen = Some(Modal::ModelPicker(Box::new(ModelPicker {
+                                    provider,
+                                    models: Vec::new(),
+                                    sel: 0,
+                                    loading: true,
+                                    error: None,
+                                    manual: String::new(),
+                                })));
+                                let tx2 = tx.clone();
+                                tokio::spawn(async move {
+                                    let res = legus_provider::fetch_models(&cfg)
+                                        .await
+                                        .map_err(|e| e.to_string());
+                                    let _ = tx2.send(UiEvent::Models(res));
+                                });
+                            }
+                        }
                         SettingAction::DeleteProvider => {
                             reopen = Some(Modal::Confirm(Confirm {
                                 message: format!("Hapus provider {}?", app.provider),
@@ -1013,6 +1081,46 @@ fn handle_modal(
                 }
                 Err(e) => form.error = Some(e),
             },
+            _ => {}
+        },
+        Modal::ModelPicker(mp) => match key.code {
+            KeyCode::Esc => keep = false,
+            KeyCode::Up => mp.sel = mp.sel.saturating_sub(1),
+            KeyCode::Down => {
+                let n = mp.filtered().len();
+                if mp.sel + 1 < n {
+                    mp.sel += 1;
+                }
+            }
+            KeyCode::Backspace => {
+                mp.manual.pop();
+                mp.sel = 0;
+            }
+            KeyCode::Char(c) if !ctrl => {
+                mp.manual.push(c);
+                mp.sel = 0;
+            }
+            KeyCode::Enter => {
+                let filtered = mp.filtered();
+                let chosen = if filtered.is_empty() {
+                    let manual = mp.manual.trim().to_string();
+                    if manual.is_empty() {
+                        None
+                    } else {
+                        Some(manual)
+                    }
+                } else {
+                    Some(filtered[mp.sel.min(filtered.len() - 1)].clone())
+                };
+                match chosen {
+                    Some(model) => {
+                        apply_model(app, &mp.provider, &model, config, registry);
+                        keep = false;
+                        reopen = Some(Modal::Settings(SettingsState::build(app, config)));
+                    }
+                    None => mp.error = Some("ketik nama model atau pilih dari daftar".to_string()),
+                }
+            }
             _ => {}
         },
         Modal::Confirm(c) => match key.code {
@@ -1153,6 +1261,26 @@ fn save_provider(
     app.provider = name;
     app.model = model;
     Ok(())
+}
+
+/// Pasang model baru pada provider, simpan, lalu bangun ulang registry.
+fn apply_model(
+    app: &mut App,
+    provider: &str,
+    model: &str,
+    config: &mut AppConfig,
+    registry: &mut Arc<ProviderRegistry>,
+) {
+    if let Some(p) = config.providers.get_mut(provider) {
+        p.model = model.to_string();
+    }
+    let _ = config.save();
+    if let Ok(r) = ProviderRegistry::from_config(config) {
+        *registry = Arc::new(r);
+    }
+    if app.provider == provider {
+        app.model = model.to_string();
+    }
 }
 
 /// Hapus provider beserta pemilihan default yang menunjuk ke sana.
@@ -1356,6 +1484,18 @@ async fn run_inner(
                 UiEvent::AssistantText(t) => app.partial.push_str(&t),
                 UiEvent::Status(s) => app.status = s,
                 UiEvent::Usage(u) => app.usage = u,
+                UiEvent::Models(res) => {
+                    if let Some(Modal::ModelPicker(mp)) = app.modals.last_mut() {
+                        mp.loading = false;
+                        match res {
+                            Ok(list) => {
+                                mp.models = list;
+                                mp.sel = 0;
+                            }
+                            Err(e) => mp.error = Some(e),
+                        }
+                    }
+                }
                 UiEvent::Permission { command, reply } => {
                     app.pending_permission = Some((command, reply));
                 }
@@ -1404,7 +1544,7 @@ fn handle_key(
 
     // Popup mengambil alih seluruh tombol selama terbuka.
     if !app.modals.is_empty() {
-        handle_modal(app, key, config, registry);
+        handle_modal(app, key, tx, config, registry);
         return;
     }
 

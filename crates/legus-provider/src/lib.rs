@@ -697,6 +697,59 @@ impl AnthropicProvider {
     }
 }
 
+/// Ambil daftar model dari endpoint `{base_url}/models` (gaya OpenAI).
+///
+/// Provider yang tidak menyediakan endpoint ini akan gagal, dan pemanggil
+/// perlu menyediakan isian manual.
+pub async fn fetch_models(cfg: &ProviderConfig) -> Result<Vec<String>> {
+    let base = cfg
+        .base_url
+        .clone()
+        .context("base_url kosong, tidak bisa mengambil daftar model")?;
+    let url = format!("{}/models", base.trim_end_matches('/'));
+
+    let client = Client::builder()
+        .timeout(cfg.timeout())
+        .build()
+        .context("Gagal membangun HTTP client")?;
+    let mut req = client.get(&url);
+    if let Some(key) = &cfg.api_key {
+        req = req.bearer_auth(key);
+    }
+
+    let resp = tokio::time::timeout(cfg.timeout(), req.send())
+        .await
+        .context("Waktu habis menghubungi provider")?
+        .context("Gagal menghubungi provider")?;
+
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(anyhow::anyhow!("provider mengembalikan status {status}"));
+    }
+
+    let value: Value = serde_json::from_str(&text).context("Respons bukan JSON")?;
+    let mut models: Vec<String> = value
+        .get("data")
+        .and_then(|d| d.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|m| m.get("id").and_then(|i| i.as_str()))
+                .map(|s| s.to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+    models.sort();
+    models.dedup();
+
+    if models.is_empty() {
+        return Err(anyhow::anyhow!(
+            "provider tidak menyediakan daftar model, isi manual"
+        ));
+    }
+    Ok(models)
+}
+
 /// Registry yang menyediakan provider berdasarkan nama.
 #[derive(Clone)]
 pub struct ProviderRegistry {
