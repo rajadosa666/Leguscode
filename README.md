@@ -20,8 +20,8 @@ CLI agent coding berbahasa Rust. Satu agent loop, banyak provider LLM.
 - Mode plan (hanya membaca) dan build (boleh mengubah), `tab` di TUI atau
   `--plan` di CLI. Mode plan menolak write/edit/bash.
 - Konfirmasi izin sebelum write/edit/bash dari TUI, dengan panel `y/n`.
-- Sidebar sesi di kiri (aktif bila lebar >= 90 kolom), `ctrl+b` untuk menutup.
-- Tema gelap/terang dari pengaturan; latar diatur lewat terminal.
+- Sidebar sesi di kiri, `ctrl+b` membuka/menutup.
+- Pilihan warna aksen (biru, ungu, hijau, oranye, merah) dari pengaturan.
 - Render markdown ringan: **tebal**, `kode`, `# judul`, dan blok kode berpagar.
 - Setiap jawaban diberi stempel `HH:MM · durasi` di bawahnya.
 - Pengaturan di TUI: tambah/hapus provider, pilih model dari daftar provider,

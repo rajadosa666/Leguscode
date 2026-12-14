@@ -48,7 +48,7 @@ pub const LOGO_W: usize = 36;
 pub fn logo() -> Vec<Line<'static>> {
     let letters = [L, E, G, U, S];
     let style = Style::default()
-        .fg(theme::text())
+        .fg(theme::TEXT)
         .add_modifier(Modifier::BOLD);
 
     (0..5)
@@ -68,7 +68,7 @@ pub fn compact_logo() -> Line<'static> {
     Line::from(Span::styled(
         "L E G U S",
         Style::default()
-            .fg(theme::text())
+            .fg(theme::TEXT)
             .add_modifier(Modifier::BOLD),
     ))
 }

@@ -26,35 +26,37 @@ use uuid::Uuid;
 
 mod art;
 
-/// Palet yang bisa berganti terang/gelap saat runtime.
+/// Palet gelap dengan beberapa pilihan warna aksen.
 mod theme {
     use ratatui::style::Color;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    static LIGHT: AtomicBool = AtomicBool::new(false);
+    pub const TEXT: Color = Color::Rgb(230, 230, 230);
+    pub const DIM: Color = Color::Rgb(122, 122, 122);
+    pub const WARN: Color = Color::Rgb(229, 192, 123);
+    pub const TRACK: Color = Color::Rgb(70, 70, 70);
 
-    pub fn set_light(light: bool) {
-        LIGHT.store(light, Ordering::Relaxed);
-    }
+    /// Pilihan aksen: biru, ungu, hijau, oranye, merah.
+    pub const ACCENTS: [(&str, Color); 5] = [
+        ("biru", Color::Rgb(110, 168, 254)),
+        ("ungu", Color::Rgb(180, 142, 173)),
+        ("hijau", Color::Rgb(106, 168, 79)),
+        ("oranye", Color::Rgb(217, 119, 66)),
+        ("merah", Color::Rgb(224, 108, 117)),
+    ];
 
-    pub fn is_light() -> bool {
-        LIGHT.load(Ordering::Relaxed)
+    static ACCENT_IDX: AtomicUsize = AtomicUsize::new(0);
+
+    pub fn set_accent(idx: usize) {
+        ACCENT_IDX.store(idx % ACCENTS.len(), Ordering::Relaxed);
     }
 
     pub fn accent() -> Color {
-        if is_light() { Color::Rgb(37, 99, 235) } else { Color::Rgb(110, 168, 254) }
+        ACCENTS[ACCENT_IDX.load(Ordering::Relaxed) % ACCENTS.len()].1
     }
-    pub fn text() -> Color {
-        if is_light() { Color::Rgb(28, 28, 30) } else { Color::Rgb(230, 230, 230) }
-    }
-    pub fn dim() -> Color {
-        if is_light() { Color::Rgb(110, 110, 116) } else { Color::Rgb(122, 122, 122) }
-    }
-    pub fn warn() -> Color {
-        if is_light() { Color::Rgb(161, 98, 7) } else { Color::Rgb(229, 192, 123) }
-    }
-    pub fn track() -> Color {
-        if is_light() { Color::Rgb(200, 200, 205) } else { Color::Rgb(70, 70, 70) }
+
+    pub fn accent_name(idx: usize) -> &'static str {
+        ACCENTS[idx % ACCENTS.len()].0
     }
 }
 
@@ -86,7 +88,7 @@ enum SettingAction {
     MaxIter,
     ModelPicker,
     ToggleAnim,
-    ToggleTheme,
+    Accent,
     AddProvider,
     DeleteProvider,
 }
@@ -305,9 +307,9 @@ impl SettingsState {
             },
             SettingItem {
                 section: Some("Tampilan"),
-                label: "Tema",
-                value: if app.light { "terang" } else { "gelap" }.to_string(),
-                action: SettingAction::ToggleTheme,
+                label: "Aksen",
+                value: theme::accent_name(app.accent_idx).to_string(),
+                action: SettingAction::Accent,
             },
             SettingItem {
                 section: None,
@@ -377,7 +379,7 @@ struct App {
     started: Option<std::time::Instant>,
     /// Sidebar sesi di kiri.
     sidebar: bool,
-    light: bool,
+    accent_idx: usize,
     sessions: Vec<(String, String, String)>,
     sidebar_sel: usize,
     task: Option<JoinHandle<()>>,
@@ -418,7 +420,7 @@ impl App {
             mode: AgentMode::Build,
             started: None,
             sidebar: true,
-            light: false,
+            accent_idx: 0,
             sessions: Vec::new(),
             sidebar_sel: 0,
             task: None,
@@ -557,31 +559,17 @@ fn column(area: Rect) -> Rect {
     }
 }
 
-/// Atur latar default terminal agar tema terang benar-benar terang.
-fn apply_terminal_bg(
-    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
-    light: bool,
-) {
-    use crossterm::style::{Color as CColor, SetBackgroundColor};
-    let color = if light {
-        CColor::Rgb { r: 246, g: 246, b: 248 }
-    } else {
-        CColor::Reset
-    };
-    let _ = execute!(terminal.backend_mut(), SetBackgroundColor(color));
-}
-
 fn render(app: &App, terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<()> {
     terminal.draw(|f| {
-        theme::set_light(app.light);
+        theme::set_accent(app.accent_idx);
         let full = f.size();
         let outer = Layout::default()
             .direction(Direction::Vertical)
             .constraints([Constraint::Min(6), Constraint::Length(1)])
             .split(full);
 
-        // Sidebar hanya bila diminta dan layar cukup lebar.
-        let show_sidebar = app.sidebar && outer[0].width >= 90;
+        // Sidebar murni mengikuti tombol buka/tutup, dengan sisa ruang aman.
+        let show_sidebar = app.sidebar && outer[0].width >= 46;
         let (side_area, main_area) = if show_sidebar {
             let panes = Layout::default()
                 .direction(Direction::Horizontal)
@@ -636,24 +624,24 @@ fn render(app: &App, terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> R
                 .map(|(c, _)| c.as_str())
                 .unwrap_or("");
             Line::from(vec![
-                Span::styled("Jalankan? ", Style::default().fg(theme::warn())),
-                Span::styled(cmd.to_string(), Style::default().fg(theme::text())),
-                Span::styled("   [y] izin  [n] tolak", Style::default().fg(theme::dim())),
+                Span::styled("Jalankan? ", Style::default().fg(theme::WARN)),
+                Span::styled(cmd.to_string(), Style::default().fg(theme::TEXT)),
+                Span::styled("   [y] izin  [n] tolak", Style::default().fg(theme::DIM)),
             ])
         } else if app.input.is_empty() {
             Line::from(Span::styled(
                 "Ask anything…  \"ringkas isi folder ini\"",
-                Style::default().fg(theme::dim()),
+                Style::default().fg(theme::DIM),
             ))
         } else {
             Line::from(Span::styled(
                 app.input.lines().next().unwrap_or("").to_string(),
-                Style::default().fg(theme::text()),
+                Style::default().fg(theme::TEXT),
             ))
         };
 
         let (mode_label, mode_color) = match app.mode {
-            AgentMode::Plan => ("plan", theme::warn()),
+            AgentMode::Plan => ("plan", theme::WARN),
             AgentMode::Build => ("build", theme::accent()),
         };
         let meta = Line::from(vec![
@@ -661,11 +649,11 @@ fn render(app: &App, terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> R
                 format!("{mode_label} "),
                 Style::default().fg(mode_color),
             ),
-            Span::styled("legus", Style::default().fg(theme::text())),
-            Span::styled(format!("  {}", app.model), Style::default().fg(theme::text())),
+            Span::styled("legus", Style::default().fg(theme::TEXT)),
+            Span::styled(format!("  {}", app.model), Style::default().fg(theme::TEXT)),
             Span::styled(
                 format!("  {}", app.provider),
-                Style::default().fg(theme::dim()),
+                Style::default().fg(theme::DIM),
             ),
         ]);
 
@@ -673,7 +661,7 @@ fn render(app: &App, terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> R
             Paragraph::new(vec![first, meta]).block(
                 Block::default()
                     .borders(Borders::ALL)
-                    .border_style(Style::default().fg(theme::dim())),
+                    .border_style(Style::default().fg(theme::DIM)),
             ),
             box_area,
         );
@@ -684,7 +672,7 @@ fn render(app: &App, terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> R
             for y in box_area.top()..box_area.bottom() {
                 let cell = buf.get_mut(box_area.x, y);
                 cell.set_style(Style::default().fg(if permission {
-                    theme::warn()
+                    theme::WARN
                 } else {
                     theme::accent()
                 }));
@@ -704,17 +692,17 @@ fn render(app: &App, terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> R
         f.render_widget(
             Paragraph::new(Line::from(vec![
                 Span::styled("@ ", Style::default().fg(theme::accent())),
-                Span::styled("files   ", Style::default().fg(theme::dim())),
+                Span::styled("files   ", Style::default().fg(theme::DIM)),
                 Span::styled("/ ", Style::default().fg(theme::accent())),
-                Span::styled("commands   ", Style::default().fg(theme::dim())),
+                Span::styled("commands   ", Style::default().fg(theme::DIM)),
                 Span::styled("esc ", Style::default().fg(theme::accent())),
-                Span::styled("cancel   ", Style::default().fg(theme::dim())),
+                Span::styled("cancel   ", Style::default().fg(theme::DIM)),
                 Span::styled("ctrl+b ", Style::default().fg(theme::accent())),
-                Span::styled("sidebar   ", Style::default().fg(theme::dim())),
+                Span::styled("sidebar   ", Style::default().fg(theme::DIM)),
                 Span::styled("ctrl+k ", Style::default().fg(theme::accent())),
-                Span::styled("perintah   ", Style::default().fg(theme::dim())),
+                Span::styled("perintah   ", Style::default().fg(theme::DIM)),
                 Span::styled("F1 ", Style::default().fg(theme::accent())),
-                Span::styled("help", Style::default().fg(theme::dim())),
+                Span::styled("help", Style::default().fg(theme::DIM)),
             ]))
             .alignment(ratatui::layout::Alignment::Right),
             parts[2],
@@ -731,9 +719,9 @@ fn render(app: &App, terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> R
         let pad = width.saturating_sub(left.chars().count() + right.chars().count());
         f.render_widget(
             Paragraph::new(Line::from(vec![
-                Span::styled(left, Style::default().fg(theme::dim())),
+                Span::styled(left, Style::default().fg(theme::DIM)),
                 Span::raw(" ".repeat(pad)),
-                Span::styled(right, Style::default().fg(theme::dim())),
+                Span::styled(right, Style::default().fg(theme::DIM)),
             ])),
             outer[1],
         );
@@ -830,15 +818,9 @@ struct Panel {
     footer: Vec<(&'static str, &'static str)>,
 }
 
-fn panel_bg() -> Color {
-    if theme::is_light() { Color::Rgb(246, 246, 248) } else { Color::Rgb(16, 16, 18) }
-}
-fn panel_section() -> Color {
-    if theme::is_light() { Color::Rgb(126, 74, 122) } else { Color::Rgb(180, 142, 173) }
-}
-fn panel_sel() -> Color {
-    if theme::is_light() { Color::Rgb(255, 214, 165) } else { Color::Rgb(245, 201, 160) }
-}
+const PANEL_BG: Color = Color::Rgb(16, 16, 18);
+const PANEL_SECTION: Color = Color::Rgb(180, 142, 173);
+const PANEL_SEL: Color = Color::Rgb(245, 201, 160);
 
 fn popup_rect(area: Rect, content_h: u16, max_bottom: u16) -> Rect {
     let w = area.width.saturating_sub(8).min(72);
@@ -888,7 +870,7 @@ fn draw_panel(f: &mut ratatui::Frame, panel: &Panel, bounds: Rect, max_bottom: u
                 // Kosongkan simbol juga: latar saja tidak menghapus karakter
                 // border kotak prompt yang berada di bawah panel.
                 cell.set_symbol(" ");
-                cell.set_bg(panel_bg());
+                cell.set_bg(PANEL_BG);
             }
         }
     }
@@ -901,12 +883,12 @@ fn draw_panel(f: &mut ratatui::Frame, panel: &Panel, bounds: Rect, max_bottom: u
     lines.push(Line::from(vec![
         Span::styled(
             panel.title.clone(),
-            Style::default().fg(theme::text()).bg(panel_bg()),
+            Style::default().fg(theme::TEXT).bg(PANEL_BG),
         ),
-        Span::styled(" ".repeat(pad), Style::default().bg(panel_bg())),
-        Span::styled("esc", Style::default().fg(theme::dim()).bg(panel_bg())),
+        Span::styled(" ".repeat(pad), Style::default().bg(PANEL_BG)),
+        Span::styled("esc", Style::default().fg(theme::DIM).bg(PANEL_BG)),
     ]));
-    lines.push(Line::from(Span::styled(" ", Style::default().bg(panel_bg()))));
+    lines.push(Line::from(Span::styled(" ", Style::default().bg(PANEL_BG))));
 
     // Pencarian
     if let Some(q) = &panel.search {
@@ -915,12 +897,12 @@ fn draw_panel(f: &mut ratatui::Frame, panel: &Panel, bounds: Rect, max_bottom: u
         } else {
             format!(" {q}")
         };
-        let color = if q.is_empty() { theme::dim() } else { theme::text() };
+        let color = if q.is_empty() { theme::DIM } else { theme::TEXT };
         lines.push(Line::from(Span::styled(
             text,
-            Style::default().fg(color).bg(panel_bg()),
+            Style::default().fg(color).bg(PANEL_BG),
         )));
-        lines.push(Line::from(Span::styled(" ", Style::default().bg(panel_bg()))));
+        lines.push(Line::from(Span::styled(" ", Style::default().bg(PANEL_BG))));
     }
 
     // Baris
@@ -930,7 +912,7 @@ fn draw_panel(f: &mut ratatui::Frame, panel: &Panel, bounds: Rect, max_bottom: u
             if Some(sec) != last_section {
                 lines.push(Line::from(Span::styled(
                     format!(" {sec}"),
-                    Style::default().fg(panel_section()).bg(panel_bg()),
+                    Style::default().fg(PANEL_SECTION).bg(PANEL_BG),
                 )));
                 last_section = Some(sec);
             }
@@ -938,13 +920,13 @@ fn draw_panel(f: &mut ratatui::Frame, panel: &Panel, bounds: Rect, max_bottom: u
         let is_sel = panel.sel == Some(i);
         let (row_style, val_style) = if is_sel {
             (
-                Style::default().fg(Color::Black).bg(panel_sel()),
-                Style::default().fg(Color::Black).bg(panel_sel()),
+                Style::default().fg(Color::Black).bg(PANEL_SEL),
+                Style::default().fg(Color::Black).bg(PANEL_SEL),
             )
         } else {
             (
-                Style::default().fg(theme::text()).bg(panel_bg()),
-                Style::default().fg(theme::dim()).bg(panel_bg()),
+                Style::default().fg(theme::TEXT).bg(PANEL_BG),
+                Style::default().fg(theme::DIM).bg(PANEL_BG),
             )
         };
         let label = format!(" {} {}", if is_sel { "•" } else { " " }, it.label);
@@ -961,22 +943,22 @@ fn draw_panel(f: &mut ratatui::Frame, panel: &Panel, bounds: Rect, max_bottom: u
     if let Some(note) = &panel.note {
         lines.push(Line::from(Span::styled(
             format!(" {note}"),
-            Style::default().fg(theme::warn()).bg(panel_bg()),
+            Style::default().fg(theme::WARN).bg(PANEL_BG),
         )));
-        lines.push(Line::from(Span::styled(" ", Style::default().bg(panel_bg()))));
+        lines.push(Line::from(Span::styled(" ", Style::default().bg(PANEL_BG))));
     }
 
     // Footer
-    lines.push(Line::from(Span::styled(" ", Style::default().bg(panel_bg()))));
-    let mut foot: Vec<Span> = vec![Span::styled(" ", Style::default().bg(panel_bg()))];
+    lines.push(Line::from(Span::styled(" ", Style::default().bg(PANEL_BG))));
+    let mut foot: Vec<Span> = vec![Span::styled(" ", Style::default().bg(PANEL_BG))];
     for (k, d) in &panel.footer {
         foot.push(Span::styled(
             format!("{k} "),
-            Style::default().fg(theme::accent()).bg(panel_bg()),
+            Style::default().fg(theme::accent()).bg(PANEL_BG),
         ));
         foot.push(Span::styled(
             format!("{d}   "),
-            Style::default().fg(theme::dim()).bg(panel_bg()),
+            Style::default().fg(theme::DIM).bg(PANEL_BG),
         ));
     }
     lines.push(Line::from(foot));
@@ -990,7 +972,7 @@ fn draw_panel(f: &mut ratatui::Frame, panel: &Panel, bounds: Rect, max_bottom: u
             if w < inner_w {
                 spans.push(Span::styled(
                     " ".repeat(inner_w - w),
-                    Style::default().fg(theme::text()).bg(panel_bg()),
+                    Style::default().fg(theme::TEXT).bg(PANEL_BG),
                 ));
             }
             Line::from(spans)
@@ -1444,9 +1426,11 @@ fn apply_change(
             let _ = config.save();
             st.items[idx].value = next.to_string();
         }
-        SettingAction::ToggleTheme => {
-            app.light = !app.light;
-            st.items[idx].value = if app.light { "terang" } else { "gelap" }.to_string();
+        SettingAction::Accent => {
+            let n = theme::ACCENTS.len() as i32;
+            app.accent_idx = ((app.accent_idx as i32 + dir).rem_euclid(n)) as usize;
+            theme::set_accent(app.accent_idx);
+            st.items[idx].value = theme::accent_name(app.accent_idx).to_string();
         }
         SettingAction::ToggleAnim => {
             app.animations = !app.animations;
@@ -1642,7 +1626,7 @@ fn inline_spans(text: &str, base: Style) -> Vec<Span<'static>> {
                 }
                 inner.push(ch);
             }
-            spans.push(Span::styled(inner, Style::default().fg(theme::warn())));
+            spans.push(Span::styled(inner, Style::default().fg(theme::WARN)));
         } else {
             buf.push(c);
         }
@@ -1661,7 +1645,7 @@ fn render_sidebar(f: &mut ratatui::Frame, app: &App, area: Rect) {
     let mut lines: Vec<Line> = Vec::new();
     lines.push(Line::from(Span::styled(
         " sesi",
-        Style::default().fg(theme::dim()),
+        Style::default().fg(theme::DIM),
     )));
     lines.push(Line::from(""));
     for (id, title, _time) in &app.sessions {
@@ -1675,12 +1659,12 @@ fn render_sidebar(f: &mut ratatui::Frame, app: &App, area: Rect) {
         if current {
             lines.push(Line::from(vec![
                 Span::styled("▌ ", Style::default().fg(theme::accent())),
-                Span::styled(text, Style::default().fg(theme::text())),
+                Span::styled(text, Style::default().fg(theme::TEXT)),
             ]));
         } else {
             lines.push(Line::from(Span::styled(
                 format!("  {text}"),
-                Style::default().fg(theme::dim()),
+                Style::default().fg(theme::DIM),
             )));
         }
     }
@@ -1689,7 +1673,7 @@ fn render_sidebar(f: &mut ratatui::Frame, app: &App, area: Rect) {
         Paragraph::new(lines).block(
             Block::default()
                 .borders(Borders::RIGHT)
-                .border_style(Style::default().fg(theme::track())),
+                .border_style(Style::default().fg(theme::TRACK)),
         ),
         area,
     );
@@ -1727,7 +1711,7 @@ fn draw_scrollbar(f: &mut ratatui::Frame, area: Rect, total: usize, scroll: u16)
         let inside = row >= start && row < start + thumb;
         let cell = buf.get_mut(x, area.y + row as u16);
         cell.set_symbol(if inside { "█" } else { "│" });
-        cell.set_fg(if inside { theme::dim() } else { theme::track() });
+        cell.set_fg(if inside { theme::DIM } else { theme::TRACK });
     }
 }
 
@@ -1779,9 +1763,9 @@ fn render_chat(f: &mut ratatui::Frame, app: &App, area: Rect) {
         let is_user = item.role == "user";
         let is_plain = is_user || item.role == "assistant";
         let base = if is_plain {
-            Style::default().fg(theme::text())
+            Style::default().fg(theme::TEXT)
         } else {
-            Style::default().fg(theme::dim())
+            Style::default().fg(theme::DIM)
         };
 
         let shown: Vec<String> = if item.role == "tool" {
@@ -1806,7 +1790,7 @@ fn render_chat(f: &mut ratatui::Frame, app: &App, area: Rect) {
             if in_code {
                 spans.push(Span::styled(
                     line.clone(),
-                    Style::default().fg(theme::warn()),
+                    Style::default().fg(theme::WARN),
                 ));
             } else if is_plain {
                 spans.extend(inline_spans(line, base));
@@ -1820,7 +1804,7 @@ fn render_chat(f: &mut ratatui::Frame, app: &App, area: Rect) {
         if let Some(meta) = &item.meta {
             lines.push(Line::from(Span::styled(
                 format!("  {meta}"),
-                Style::default().fg(theme::dim()),
+                Style::default().fg(theme::DIM),
             )));
         }
         lines.push(Line::from(""));
@@ -1830,7 +1814,7 @@ fn render_chat(f: &mut ratatui::Frame, app: &App, area: Rect) {
         for line in wrap_text(&app.partial, avail) {
             lines.push(Line::from(vec![
                 Span::raw("  "),
-                Span::styled(line, Style::default().fg(theme::text())),
+                Span::styled(line, Style::default().fg(theme::TEXT)),
             ]));
         }
     }
@@ -1900,13 +1884,8 @@ async fn run_inner(
     }
 
     let (tx, mut rx) = mpsc::unbounded_channel::<UiEvent>();
-    let mut bg_light = false;
 
     loop {
-        if app.light != bg_light {
-            apply_terminal_bg(terminal, app.light);
-            bg_light = app.light;
-        }
         app.tick = app.tick.wrapping_add(1);
         render(&app, terminal)?;
 
