@@ -20,6 +20,8 @@ CLI agent coding berbahasa Rust. Satu agent loop, banyak provider LLM.
 - Mode plan (hanya membaca) dan build (boleh mengubah), `tab` di TUI atau
   `--plan` di CLI. Mode plan menolak write/edit/bash.
 - Konfirmasi izin sebelum write/edit/bash dari TUI, dengan panel `y/n`.
+- Sidebar sesi di kiri (aktif bila lebar >= 90 kolom), `ctrl+b` untuk menutup.
+- Tema gelap/terang dari pengaturan; latar diatur lewat terminal.
 - Render markdown ringan: **tebal**, `kode`, `# judul`, dan blok kode berpagar.
 - Setiap jawaban diberi stempel `HH:MM · durasi` di bawahnya.
 - Pengaturan di TUI: tambah/hapus provider, pilih model dari daftar provider,
@@ -122,6 +124,8 @@ legus -p groq --continue
 #   /settings              atur provider, model, dan tampilan
 #   /sessions              daftar sesi, enter untuk membuka
 #   ctrl+k                 palette perintah (cari dan jalankan)
+#   ctrl+b                 tampilkan/sembunyikan sidebar sesi
+#   roda mouse             gulir percakapan; klik sidebar untuk pindah sesi
 #   tab                    ganti mode plan/build
 #   esc                    batalkan agen yang berjalan
 #   pgup / pgdn / home / end   gulir riwayat

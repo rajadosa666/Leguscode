@@ -26,14 +26,36 @@ use uuid::Uuid;
 
 mod art;
 
-/// Palet minimal: putih, abu, satu aksen biru.
+/// Palet yang bisa berganti terang/gelap saat runtime.
 mod theme {
     use ratatui::style::Color;
-    pub const ACCENT: Color = Color::Rgb(110, 168, 254);
-    pub const TEXT: Color = Color::Rgb(230, 230, 230);
-    pub const DIM: Color = Color::Rgb(122, 122, 122);
-    pub const WARN: Color = Color::Rgb(229, 192, 123);
-    pub const TRACK: Color = Color::Rgb(70, 70, 70);
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static LIGHT: AtomicBool = AtomicBool::new(false);
+
+    pub fn set_light(light: bool) {
+        LIGHT.store(light, Ordering::Relaxed);
+    }
+
+    pub fn is_light() -> bool {
+        LIGHT.load(Ordering::Relaxed)
+    }
+
+    pub fn accent() -> Color {
+        if is_light() { Color::Rgb(37, 99, 235) } else { Color::Rgb(110, 168, 254) }
+    }
+    pub fn text() -> Color {
+        if is_light() { Color::Rgb(28, 28, 30) } else { Color::Rgb(230, 230, 230) }
+    }
+    pub fn dim() -> Color {
+        if is_light() { Color::Rgb(110, 110, 116) } else { Color::Rgb(122, 122, 122) }
+    }
+    pub fn warn() -> Color {
+        if is_light() { Color::Rgb(161, 98, 7) } else { Color::Rgb(229, 192, 123) }
+    }
+    pub fn track() -> Color {
+        if is_light() { Color::Rgb(200, 200, 205) } else { Color::Rgb(70, 70, 70) }
+    }
 }
 
 /// Satu baris percakapan yang sudah selesai.
@@ -64,6 +86,7 @@ enum SettingAction {
     MaxIter,
     ModelPicker,
     ToggleAnim,
+    ToggleTheme,
     AddProvider,
     DeleteProvider,
 }
@@ -282,6 +305,12 @@ impl SettingsState {
             },
             SettingItem {
                 section: Some("Tampilan"),
+                label: "Tema",
+                value: if app.light { "terang" } else { "gelap" }.to_string(),
+                action: SettingAction::ToggleTheme,
+            },
+            SettingItem {
+                section: None,
                 label: "Animasi",
                 value: if app.animations { "on" } else { "off" }.to_string(),
                 action: SettingAction::ToggleAnim,
@@ -346,6 +375,11 @@ struct App {
     mode: AgentMode,
     /// Waktu mulai permintaan yang sedang berjalan.
     started: Option<std::time::Instant>,
+    /// Sidebar sesi di kiri.
+    sidebar: bool,
+    light: bool,
+    sessions: Vec<(String, String, String)>,
+    sidebar_sel: usize,
     task: Option<JoinHandle<()>>,
     quit: bool,
 }
@@ -383,6 +417,10 @@ impl App {
             animations: true,
             mode: AgentMode::Build,
             started: None,
+            sidebar: true,
+            light: false,
+            sessions: Vec::new(),
+            sidebar_sel: 0,
             task: None,
             quit: false,
         }
@@ -519,15 +557,45 @@ fn column(area: Rect) -> Rect {
     }
 }
 
+/// Atur latar default terminal agar tema terang benar-benar terang.
+fn apply_terminal_bg(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    light: bool,
+) {
+    use crossterm::style::{Color as CColor, SetBackgroundColor};
+    let color = if light {
+        CColor::Rgb { r: 246, g: 246, b: 248 }
+    } else {
+        CColor::Reset
+    };
+    let _ = execute!(terminal.backend_mut(), SetBackgroundColor(color));
+}
+
 fn render(app: &App, terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<()> {
     terminal.draw(|f| {
+        theme::set_light(app.light);
         let full = f.size();
         let outer = Layout::default()
             .direction(Direction::Vertical)
             .constraints([Constraint::Min(6), Constraint::Length(1)])
             .split(full);
 
-        let col = column(outer[0]);
+        // Sidebar hanya bila diminta dan layar cukup lebar.
+        let show_sidebar = app.sidebar && outer[0].width >= 90;
+        let (side_area, main_area) = if show_sidebar {
+            let panes = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Length(28), Constraint::Min(40)])
+                .split(outer[0]);
+            (Some(panes[0]), panes[1])
+        } else {
+            (None, outer[0])
+        };
+        let col = column(main_area);
+
+        if let Some(side) = side_area {
+            render_sidebar(f, app, side);
+        }
         let parts = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
@@ -568,36 +636,36 @@ fn render(app: &App, terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> R
                 .map(|(c, _)| c.as_str())
                 .unwrap_or("");
             Line::from(vec![
-                Span::styled("Jalankan? ", Style::default().fg(theme::WARN)),
-                Span::styled(cmd.to_string(), Style::default().fg(theme::TEXT)),
-                Span::styled("   [y] izin  [n] tolak", Style::default().fg(theme::DIM)),
+                Span::styled("Jalankan? ", Style::default().fg(theme::warn())),
+                Span::styled(cmd.to_string(), Style::default().fg(theme::text())),
+                Span::styled("   [y] izin  [n] tolak", Style::default().fg(theme::dim())),
             ])
         } else if app.input.is_empty() {
             Line::from(Span::styled(
                 "Ask anything…  \"ringkas isi folder ini\"",
-                Style::default().fg(theme::DIM),
+                Style::default().fg(theme::dim()),
             ))
         } else {
             Line::from(Span::styled(
                 app.input.lines().next().unwrap_or("").to_string(),
-                Style::default().fg(theme::TEXT),
+                Style::default().fg(theme::text()),
             ))
         };
 
         let (mode_label, mode_color) = match app.mode {
-            AgentMode::Plan => ("plan", theme::WARN),
-            AgentMode::Build => ("build", theme::ACCENT),
+            AgentMode::Plan => ("plan", theme::warn()),
+            AgentMode::Build => ("build", theme::accent()),
         };
         let meta = Line::from(vec![
             Span::styled(
                 format!("{mode_label} "),
                 Style::default().fg(mode_color),
             ),
-            Span::styled("legus", Style::default().fg(theme::TEXT)),
-            Span::styled(format!("  {}", app.model), Style::default().fg(theme::TEXT)),
+            Span::styled("legus", Style::default().fg(theme::text())),
+            Span::styled(format!("  {}", app.model), Style::default().fg(theme::text())),
             Span::styled(
                 format!("  {}", app.provider),
-                Style::default().fg(theme::DIM),
+                Style::default().fg(theme::dim()),
             ),
         ]);
 
@@ -605,7 +673,7 @@ fn render(app: &App, terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> R
             Paragraph::new(vec![first, meta]).block(
                 Block::default()
                     .borders(Borders::ALL)
-                    .border_style(Style::default().fg(theme::DIM)),
+                    .border_style(Style::default().fg(theme::dim())),
             ),
             box_area,
         );
@@ -616,9 +684,9 @@ fn render(app: &App, terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> R
             for y in box_area.top()..box_area.bottom() {
                 let cell = buf.get_mut(box_area.x, y);
                 cell.set_style(Style::default().fg(if permission {
-                    theme::WARN
+                    theme::warn()
                 } else {
-                    theme::ACCENT
+                    theme::accent()
                 }));
             }
         }
@@ -635,16 +703,18 @@ fn render(app: &App, terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> R
         // ── Hint di bawah kotak ──────────────────────────────────────────
         f.render_widget(
             Paragraph::new(Line::from(vec![
-                Span::styled("@ ", Style::default().fg(theme::ACCENT)),
-                Span::styled("files   ", Style::default().fg(theme::DIM)),
-                Span::styled("/ ", Style::default().fg(theme::ACCENT)),
-                Span::styled("commands   ", Style::default().fg(theme::DIM)),
-                Span::styled("esc ", Style::default().fg(theme::ACCENT)),
-                Span::styled("cancel   ", Style::default().fg(theme::DIM)),
-                Span::styled("ctrl+k ", Style::default().fg(theme::ACCENT)),
-                Span::styled("perintah   ", Style::default().fg(theme::DIM)),
-                Span::styled("F1 ", Style::default().fg(theme::ACCENT)),
-                Span::styled("help", Style::default().fg(theme::DIM)),
+                Span::styled("@ ", Style::default().fg(theme::accent())),
+                Span::styled("files   ", Style::default().fg(theme::dim())),
+                Span::styled("/ ", Style::default().fg(theme::accent())),
+                Span::styled("commands   ", Style::default().fg(theme::dim())),
+                Span::styled("esc ", Style::default().fg(theme::accent())),
+                Span::styled("cancel   ", Style::default().fg(theme::dim())),
+                Span::styled("ctrl+b ", Style::default().fg(theme::accent())),
+                Span::styled("sidebar   ", Style::default().fg(theme::dim())),
+                Span::styled("ctrl+k ", Style::default().fg(theme::accent())),
+                Span::styled("perintah   ", Style::default().fg(theme::dim())),
+                Span::styled("F1 ", Style::default().fg(theme::accent())),
+                Span::styled("help", Style::default().fg(theme::dim())),
             ]))
             .alignment(ratatui::layout::Alignment::Right),
             parts[2],
@@ -661,9 +731,9 @@ fn render(app: &App, terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> R
         let pad = width.saturating_sub(left.chars().count() + right.chars().count());
         f.render_widget(
             Paragraph::new(Line::from(vec![
-                Span::styled(left, Style::default().fg(theme::DIM)),
+                Span::styled(left, Style::default().fg(theme::dim())),
                 Span::raw(" ".repeat(pad)),
-                Span::styled(right, Style::default().fg(theme::DIM)),
+                Span::styled(right, Style::default().fg(theme::dim())),
             ])),
             outer[1],
         );
@@ -704,7 +774,7 @@ fn render(app: &App, terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> R
                 note: None,
                 footer,
             };
-            draw_panel(f, &panel, parts[1].y);
+            draw_panel(f, &panel, col, parts[1].y);
         }
 
         // ── Izin shell juga memakai panel ───────────────────────────────
@@ -721,20 +791,20 @@ fn render(app: &App, terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> R
                 note: None,
                 footer: vec![("y", "izinkan"), ("n", "tolak")],
             };
-            draw_panel(f, &panel, parts[1].y);
+            draw_panel(f, &panel, col, parts[1].y);
         }
 
         // ── Modal di atas segalanya ─────────────────────────────────────
         match app.modals.last() {
-            Some(Modal::Help) => draw_panel(f, &panel_help(), parts[1].y),
-            Some(Modal::Settings(st)) => draw_panel(f, &panel_settings(st), parts[1].y),
+            Some(Modal::Help) => draw_panel(f, &panel_help(), col, parts[1].y),
+            Some(Modal::Settings(st)) => draw_panel(f, &panel_settings(st), col, parts[1].y),
             Some(Modal::ProviderForm(form)) => {
-                draw_panel(f, &panel_provider_form(form), parts[1].y)
+                draw_panel(f, &panel_provider_form(form), col, parts[1].y)
             }
-            Some(Modal::ModelPicker(mp)) => draw_panel(f, &panel_model_picker(mp), parts[1].y),
-            Some(Modal::Sessions(list)) => draw_panel(f, &panel_sessions(list), parts[1].y),
-            Some(Modal::Palette(p)) => draw_panel(f, &panel_palette(p), parts[1].y),
-            Some(Modal::Confirm(c)) => draw_panel(f, &panel_confirm(c), parts[1].y),
+            Some(Modal::ModelPicker(mp)) => draw_panel(f, &panel_model_picker(mp), col, parts[1].y),
+            Some(Modal::Sessions(list)) => draw_panel(f, &panel_sessions(list), col, parts[1].y),
+            Some(Modal::Palette(p)) => draw_panel(f, &panel_palette(p), col, parts[1].y),
+            Some(Modal::Confirm(c)) => draw_panel(f, &panel_confirm(c), col, parts[1].y),
             None => {}
         }
     })?;
@@ -760,9 +830,15 @@ struct Panel {
     footer: Vec<(&'static str, &'static str)>,
 }
 
-const PANEL_BG: Color = Color::Rgb(16, 16, 18);
-const PANEL_SECTION: Color = Color::Rgb(180, 142, 173);
-const PANEL_SEL: Color = Color::Rgb(245, 201, 160);
+fn panel_bg() -> Color {
+    if theme::is_light() { Color::Rgb(246, 246, 248) } else { Color::Rgb(16, 16, 18) }
+}
+fn panel_section() -> Color {
+    if theme::is_light() { Color::Rgb(126, 74, 122) } else { Color::Rgb(180, 142, 173) }
+}
+fn panel_sel() -> Color {
+    if theme::is_light() { Color::Rgb(255, 214, 165) } else { Color::Rgb(245, 201, 160) }
+}
 
 fn popup_rect(area: Rect, content_h: u16, max_bottom: u16) -> Rect {
     let w = area.width.saturating_sub(8).min(72);
@@ -778,7 +854,7 @@ fn popup_rect(area: Rect, content_h: u16, max_bottom: u16) -> Rect {
     }
 }
 
-fn draw_panel(f: &mut ratatui::Frame, panel: &Panel, max_bottom: u16) {
+fn draw_panel(f: &mut ratatui::Frame, panel: &Panel, bounds: Rect, max_bottom: u16) {
     // Hitung tinggi: judul, kosong, pencarian, baris, kosong, footer.
     let mut headers = 0usize;
     let mut last: Option<&str> = None;
@@ -800,7 +876,7 @@ fn draw_panel(f: &mut ratatui::Frame, panel: &Panel, max_bottom: u16) {
     }
     content += 1 + 1; // kosong + footer
 
-    let area = popup_rect(f.size(), content as u16, max_bottom);
+    let area = popup_rect(bounds, content as u16, max_bottom);
     f.render_widget(Clear, area);
 
     // Latar penuh supaya panel tampak satu blok.
@@ -812,7 +888,7 @@ fn draw_panel(f: &mut ratatui::Frame, panel: &Panel, max_bottom: u16) {
                 // Kosongkan simbol juga: latar saja tidak menghapus karakter
                 // border kotak prompt yang berada di bawah panel.
                 cell.set_symbol(" ");
-                cell.set_bg(PANEL_BG);
+                cell.set_bg(panel_bg());
             }
         }
     }
@@ -825,12 +901,12 @@ fn draw_panel(f: &mut ratatui::Frame, panel: &Panel, max_bottom: u16) {
     lines.push(Line::from(vec![
         Span::styled(
             panel.title.clone(),
-            Style::default().fg(theme::TEXT).bg(PANEL_BG),
+            Style::default().fg(theme::text()).bg(panel_bg()),
         ),
-        Span::styled(" ".repeat(pad), Style::default().bg(PANEL_BG)),
-        Span::styled("esc", Style::default().fg(theme::DIM).bg(PANEL_BG)),
+        Span::styled(" ".repeat(pad), Style::default().bg(panel_bg())),
+        Span::styled("esc", Style::default().fg(theme::dim()).bg(panel_bg())),
     ]));
-    lines.push(Line::from(Span::styled(" ", Style::default().bg(PANEL_BG))));
+    lines.push(Line::from(Span::styled(" ", Style::default().bg(panel_bg()))));
 
     // Pencarian
     if let Some(q) = &panel.search {
@@ -839,12 +915,12 @@ fn draw_panel(f: &mut ratatui::Frame, panel: &Panel, max_bottom: u16) {
         } else {
             format!(" {q}")
         };
-        let color = if q.is_empty() { theme::DIM } else { theme::TEXT };
+        let color = if q.is_empty() { theme::dim() } else { theme::text() };
         lines.push(Line::from(Span::styled(
             text,
-            Style::default().fg(color).bg(PANEL_BG),
+            Style::default().fg(color).bg(panel_bg()),
         )));
-        lines.push(Line::from(Span::styled(" ", Style::default().bg(PANEL_BG))));
+        lines.push(Line::from(Span::styled(" ", Style::default().bg(panel_bg()))));
     }
 
     // Baris
@@ -854,7 +930,7 @@ fn draw_panel(f: &mut ratatui::Frame, panel: &Panel, max_bottom: u16) {
             if Some(sec) != last_section {
                 lines.push(Line::from(Span::styled(
                     format!(" {sec}"),
-                    Style::default().fg(PANEL_SECTION).bg(PANEL_BG),
+                    Style::default().fg(panel_section()).bg(panel_bg()),
                 )));
                 last_section = Some(sec);
             }
@@ -862,13 +938,13 @@ fn draw_panel(f: &mut ratatui::Frame, panel: &Panel, max_bottom: u16) {
         let is_sel = panel.sel == Some(i);
         let (row_style, val_style) = if is_sel {
             (
-                Style::default().fg(Color::Black).bg(PANEL_SEL),
-                Style::default().fg(Color::Black).bg(PANEL_SEL),
+                Style::default().fg(Color::Black).bg(panel_sel()),
+                Style::default().fg(Color::Black).bg(panel_sel()),
             )
         } else {
             (
-                Style::default().fg(theme::TEXT).bg(PANEL_BG),
-                Style::default().fg(theme::DIM).bg(PANEL_BG),
+                Style::default().fg(theme::text()).bg(panel_bg()),
+                Style::default().fg(theme::dim()).bg(panel_bg()),
             )
         };
         let label = format!(" {} {}", if is_sel { "•" } else { " " }, it.label);
@@ -885,22 +961,22 @@ fn draw_panel(f: &mut ratatui::Frame, panel: &Panel, max_bottom: u16) {
     if let Some(note) = &panel.note {
         lines.push(Line::from(Span::styled(
             format!(" {note}"),
-            Style::default().fg(theme::WARN).bg(PANEL_BG),
+            Style::default().fg(theme::warn()).bg(panel_bg()),
         )));
-        lines.push(Line::from(Span::styled(" ", Style::default().bg(PANEL_BG))));
+        lines.push(Line::from(Span::styled(" ", Style::default().bg(panel_bg()))));
     }
 
     // Footer
-    lines.push(Line::from(Span::styled(" ", Style::default().bg(PANEL_BG))));
-    let mut foot: Vec<Span> = vec![Span::styled(" ", Style::default().bg(PANEL_BG))];
+    lines.push(Line::from(Span::styled(" ", Style::default().bg(panel_bg()))));
+    let mut foot: Vec<Span> = vec![Span::styled(" ", Style::default().bg(panel_bg()))];
     for (k, d) in &panel.footer {
         foot.push(Span::styled(
             format!("{k} "),
-            Style::default().fg(theme::ACCENT).bg(PANEL_BG),
+            Style::default().fg(theme::accent()).bg(panel_bg()),
         ));
         foot.push(Span::styled(
             format!("{d}   "),
-            Style::default().fg(theme::DIM).bg(PANEL_BG),
+            Style::default().fg(theme::dim()).bg(panel_bg()),
         ));
     }
     lines.push(Line::from(foot));
@@ -914,7 +990,7 @@ fn draw_panel(f: &mut ratatui::Frame, panel: &Panel, max_bottom: u16) {
             if w < inner_w {
                 spans.push(Span::styled(
                     " ".repeat(inner_w - w),
-                    Style::default().fg(theme::TEXT).bg(PANEL_BG),
+                    Style::default().fg(theme::text()).bg(panel_bg()),
                 ));
             }
             Line::from(spans)
@@ -1288,15 +1364,7 @@ fn handle_modal(
             }
             KeyCode::Enter => {
                 if let Some((id, _, _)) = list.items.get(list.sel).cloned() {
-                    app.session_id = id.clone();
-                    app.items.clear();
-                    if let Ok(msgs) = sessions.get_messages(&id) {
-                        for m in msgs {
-                            if m.role != "tool" {
-                                app.push(&m.role, &m.content);
-                            }
-                        }
-                    }
+                    open_session(app, &id, sessions);
                     app.push("info", &format!("sesi {id} dibuka"));
                 }
                 keep = false;
@@ -1375,6 +1443,10 @@ fn apply_change(
             config.max_iterations = Some(next as usize);
             let _ = config.save();
             st.items[idx].value = next.to_string();
+        }
+        SettingAction::ToggleTheme => {
+            app.light = !app.light;
+            st.items[idx].value = if app.light { "terang" } else { "gelap" }.to_string();
         }
         SettingAction::ToggleAnim => {
             app.animations = !app.animations;
@@ -1503,6 +1575,21 @@ fn delete_provider(
     Ok(())
 }
 
+/// Muat ulang daftar sesi untuk sidebar.
+fn refresh_sessions(app: &mut App, store: &SessionStore) {
+    let rows = store.list_sessions().unwrap_or_default();
+    app.sessions = rows
+        .into_iter()
+        .map(|(id, time)| {
+            let title = store.preview(&id).unwrap_or_default();
+            (id, title, time.chars().take(16).collect())
+        })
+        .collect();
+    if let Some(pos) = app.sessions.iter().position(|(id, _, _)| *id == app.session_id) {
+        app.sidebar_sel = pos;
+    }
+}
+
 /// Jam UTC dalam bentuk HH:MM. Cukup untuk stempel waktu pesan.
 fn clock() -> String {
     let secs = std::time::SystemTime::now()
@@ -1555,7 +1642,7 @@ fn inline_spans(text: &str, base: Style) -> Vec<Span<'static>> {
                 }
                 inner.push(ch);
             }
-            spans.push(Span::styled(inner, Style::default().fg(theme::WARN)));
+            spans.push(Span::styled(inner, Style::default().fg(theme::warn())));
         } else {
             buf.push(c);
         }
@@ -1567,6 +1654,61 @@ fn inline_spans(text: &str, base: Style) -> Vec<Span<'static>> {
         spans.push(Span::styled(String::new(), base));
     }
     spans
+}
+
+/// Sidebar daftar sesi di kiri.
+fn render_sidebar(f: &mut ratatui::Frame, app: &App, area: Rect) {
+    let mut lines: Vec<Line> = Vec::new();
+    lines.push(Line::from(Span::styled(
+        " sesi",
+        Style::default().fg(theme::dim()),
+    )));
+    lines.push(Line::from(""));
+    for (id, title, _time) in &app.sessions {
+        let current = *id == app.session_id;
+        let label = if title.trim().is_empty() {
+            "(tanpa pesan)"
+        } else {
+            title
+        };
+        let text: String = label.chars().take(23).collect();
+        if current {
+            lines.push(Line::from(vec![
+                Span::styled("▌ ", Style::default().fg(theme::accent())),
+                Span::styled(text, Style::default().fg(theme::text())),
+            ]));
+        } else {
+            lines.push(Line::from(Span::styled(
+                format!("  {text}"),
+                Style::default().fg(theme::dim()),
+            )));
+        }
+    }
+
+    f.render_widget(
+        Paragraph::new(lines).block(
+            Block::default()
+                .borders(Borders::RIGHT)
+                .border_style(Style::default().fg(theme::track())),
+        ),
+        area,
+    );
+}
+
+/// Buka sesi: ganti id dan muat riwayatnya ke layar.
+fn open_session(app: &mut App, id: &str, store: &SessionStore) {
+    app.session_id = id.to_string();
+    app.items.clear();
+    app.partial.clear();
+    app.scroll_back = 0;
+    if let Ok(msgs) = store.get_messages(id) {
+        for m in msgs {
+            if m.role != "tool" {
+                app.push(&m.role, &m.content);
+            }
+        }
+    }
+    refresh_sessions(app, store);
 }
 
 /// Penggulung tipis di kolom paling kanan area percakapan.
@@ -1585,7 +1727,7 @@ fn draw_scrollbar(f: &mut ratatui::Frame, area: Rect, total: usize, scroll: u16)
         let inside = row >= start && row < start + thumb;
         let cell = buf.get_mut(x, area.y + row as u16);
         cell.set_symbol(if inside { "█" } else { "│" });
-        cell.set_fg(if inside { theme::DIM } else { theme::TRACK });
+        cell.set_fg(if inside { theme::dim() } else { theme::track() });
     }
 }
 
@@ -1637,9 +1779,9 @@ fn render_chat(f: &mut ratatui::Frame, app: &App, area: Rect) {
         let is_user = item.role == "user";
         let is_plain = is_user || item.role == "assistant";
         let base = if is_plain {
-            Style::default().fg(theme::TEXT)
+            Style::default().fg(theme::text())
         } else {
-            Style::default().fg(theme::DIM)
+            Style::default().fg(theme::dim())
         };
 
         let shown: Vec<String> = if item.role == "tool" {
@@ -1657,14 +1799,14 @@ fn render_chat(f: &mut ratatui::Frame, app: &App, area: Rect) {
             }
             let mut spans: Vec<Span> = Vec::new();
             if is_user && first {
-                spans.push(Span::styled("▌ ", Style::default().fg(theme::ACCENT)));
+                spans.push(Span::styled("▌ ", Style::default().fg(theme::accent())));
             } else {
                 spans.push(Span::raw("  "));
             }
             if in_code {
                 spans.push(Span::styled(
                     line.clone(),
-                    Style::default().fg(theme::WARN),
+                    Style::default().fg(theme::warn()),
                 ));
             } else if is_plain {
                 spans.extend(inline_spans(line, base));
@@ -1678,7 +1820,7 @@ fn render_chat(f: &mut ratatui::Frame, app: &App, area: Rect) {
         if let Some(meta) = &item.meta {
             lines.push(Line::from(Span::styled(
                 format!("  {meta}"),
-                Style::default().fg(theme::DIM),
+                Style::default().fg(theme::dim()),
             )));
         }
         lines.push(Line::from(""));
@@ -1688,7 +1830,7 @@ fn render_chat(f: &mut ratatui::Frame, app: &App, area: Rect) {
         for line in wrap_text(&app.partial, avail) {
             lines.push(Line::from(vec![
                 Span::raw("  "),
-                Span::styled(line, Style::default().fg(theme::TEXT)),
+                Span::styled(line, Style::default().fg(theme::text())),
             ]));
         }
     }
@@ -1750,6 +1892,7 @@ async fn run_inner(
     sessions.ensure_session(&sid)?;
 
     let mut app = App::new(&pname, &model, &sid, tools.list().len());
+    refresh_sessions(&mut app, &sessions);
     for m in sessions.get_messages(&sid)? {
         if m.role != "tool" {
             app.push(&m.role, &m.content);
@@ -1757,8 +1900,13 @@ async fn run_inner(
     }
 
     let (tx, mut rx) = mpsc::unbounded_channel::<UiEvent>();
+    let mut bg_light = false;
 
     loop {
+        if app.light != bg_light {
+            apply_terminal_bg(terminal, app.light);
+            bg_light = app.light;
+        }
         app.tick = app.tick.wrapping_add(1);
         render(&app, terminal)?;
 
@@ -1767,11 +1915,22 @@ async fn run_inner(
         }
 
         if event::poll(Duration::from_millis(50))? {
-            if let Event::Key(key) = event::read()? {
-                if key.kind != KeyEventKind::Press {
-                    continue;
+            match event::read()? {
+                Event::Key(key) => {
+                    if key.kind == KeyEventKind::Press {
+                        handle_key(
+                            &mut app,
+                            key,
+                            &tx,
+                            &mut registry,
+                            &mut config,
+                            &tools,
+                            &mut sessions,
+                        );
+                    }
                 }
-                handle_key(&mut app, key, &tx, &mut registry, &mut config, &tools, &mut sessions);
+                Event::Mouse(me) => handle_mouse(&mut app, me, &mut sessions),
+                _ => {}
             }
         }
 
@@ -1821,6 +1980,7 @@ async fn run_inner(
                     app.status = "ready".to_string();
                     app.partial.clear();
                     app.scroll_back = 0;
+                    refresh_sessions(&mut app, &sessions);
                 }
             }
         }
@@ -1860,6 +2020,10 @@ fn handle_key(
         KeyCode::F(1) => app.modals.push(Modal::Help),
         KeyCode::Char('k') if ctrl => {
             app.modals.push(Modal::Palette(PaletteState::build()))
+        }
+        KeyCode::Char('b') if ctrl => {
+            app.sidebar = !app.sidebar;
+            refresh_sessions(app, sessions);
         }
         KeyCode::Char('c') if ctrl => app.quit = true,
         KeyCode::Char('d') if ctrl => app.quit = true,
@@ -1935,6 +2099,35 @@ fn handle_key(
         KeyCode::Char(c) => {
             app.insert_char(c);
             refresh_popup(app);
+        }
+        _ => {}
+    }
+}
+
+/// Tombol mouse: roda menggulir percakapan, klik sidebar membuka sesi.
+fn handle_mouse(
+    app: &mut App,
+    me: crossterm::event::MouseEvent,
+    sessions: &mut SessionStore,
+) {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    match me.kind {
+        MouseEventKind::ScrollUp => {
+            app.scroll_back = app.scroll_back.saturating_add(3);
+        }
+        MouseEventKind::ScrollDown => {
+            app.scroll_back = app.scroll_back.saturating_sub(3);
+        }
+        MouseEventKind::Down(MouseButton::Left) => {
+            if app.sidebar && app.modals.is_empty() {
+                // Baris 0 judul, baris 1 kosong, daftar mulai baris 2.
+                if me.column < 28 && me.row >= 2 {
+                    let idx = (me.row - 2) as usize;
+                    if let Some((id, _, _)) = app.sessions.get(idx).cloned() {
+                        open_session(app, &id, sessions);
+                    }
+                }
+            }
         }
         _ => {}
     }
