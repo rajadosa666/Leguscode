@@ -385,6 +385,10 @@ struct App {
     accent_idx: usize,
     sessions: Vec<(String, String, String)>,
     sidebar_sel: usize,
+    /// Baris pertama yang terlihat di sidebar.
+    sidebar_offset: usize,
+    /// Ikuti sesi aktif di sidebar; dimatikan saat pengguna menggulir manual.
+    sidebar_follow: bool,
     task: Option<JoinHandle<()>>,
     quit: bool,
 }
@@ -427,6 +431,8 @@ impl App {
             accent_idx: 0,
             sessions: Vec::new(),
             sidebar_sel: 0,
+            sidebar_offset: 0,
+            sidebar_follow: true,
             task: None,
             quit: false,
         }
@@ -563,7 +569,7 @@ fn column(area: Rect) -> Rect {
     }
 }
 
-fn render(app: &App, terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<()> {
+fn render(app: &mut App, terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<()> {
     terminal.draw(|f| {
         theme::set_accent(app.accent_idx);
         let full = f.size();
@@ -1634,14 +1640,31 @@ fn inline_spans(text: &str, base: Style) -> Vec<Span<'static>> {
 }
 
 /// Sidebar daftar sesi di kiri.
-fn render_sidebar(f: &mut ratatui::Frame, app: &App, area: Rect) {
+fn render_sidebar(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
     let mut lines: Vec<Line> = Vec::new();
     lines.push(Line::from(Span::styled(
         " sesi",
         Style::default().fg(theme::DIM),
     )));
     lines.push(Line::from(""));
-    for (id, title, _time) in &app.sessions {
+
+    // Jumlah baris yang muat: tinggi dikurangi judul dan baris kosong.
+    let visible = (area.height as usize).saturating_sub(2).max(1);
+    let total = app.sessions.len();
+
+    // Jaga sesi aktif tetap terlihat, kecuali pengguna sedang menggulir.
+    if app.sidebar_follow {
+        if let Some(cur) = app.sessions.iter().position(|(id, _, _)| *id == app.session_id) {
+            if cur < app.sidebar_offset {
+                app.sidebar_offset = cur;
+            } else if cur >= app.sidebar_offset + visible {
+                app.sidebar_offset = cur + 1 - visible;
+            }
+        }
+    }
+    app.sidebar_offset = app.sidebar_offset.min(total.saturating_sub(visible.min(total)));
+
+    for (id, title, _time) in app.sessions.iter().skip(app.sidebar_offset).take(visible) {
         let current = *id == app.session_id;
         let label = if title.trim().is_empty() {
             "(tanpa pesan)"
@@ -1679,6 +1702,7 @@ fn open_session(app: &mut App, id: &str, store: &SessionStore) {
         return;
     }
     app.session_id = id.to_string();
+    app.sidebar_follow = true;
     app.items.clear();
     app.partial.clear();
     app.scroll_back = 0;
@@ -1884,7 +1908,7 @@ async fn run_inner(
 
     loop {
         app.tick = app.tick.wrapping_add(1);
-        render(&app, terminal)?;
+        render(&mut app, terminal)?;
 
         if app.quit {
             break;
@@ -2103,21 +2127,35 @@ fn handle_mouse(
     if !app.modals.is_empty() {
         return;
     }
+
+    // Kursor di atas sidebar?
+    let over_sidebar = app.sidebar && me.column < 28;
+
     match me.kind {
         MouseEventKind::ScrollUp => {
-            app.scroll_back = app.scroll_back.saturating_add(3);
+            if over_sidebar {
+                app.sidebar_follow = false;
+                app.sidebar_offset = app.sidebar_offset.saturating_sub(3);
+            } else {
+                app.scroll_back = app.scroll_back.saturating_add(3);
+            }
         }
         MouseEventKind::ScrollDown => {
-            app.scroll_back = app.scroll_back.saturating_sub(3);
+            if over_sidebar {
+                app.sidebar_follow = false;
+                app.sidebar_offset = app.sidebar_offset.saturating_add(3);
+            } else {
+                app.scroll_back = app.scroll_back.saturating_sub(3);
+            }
         }
         MouseEventKind::Down(MouseButton::Left) => {
-            if app.sidebar && app.modals.is_empty() {
+            if over_sidebar && me.row >= 2 {
                 // Baris 0 judul, baris 1 kosong, daftar mulai baris 2.
-                if me.column < 28 && me.row >= 2 {
-                    let idx = (me.row - 2) as usize;
-                    if let Some((id, _, _)) = app.sessions.get(idx).cloned() {
-                        open_session(app, &id, sessions);
-                    }
+                let idx = app.sidebar_offset + (me.row - 2) as usize;
+                if let Some((id, _, _)) = app.sessions.get(idx).cloned() {
+                    open_session(app, &id, sessions);
+                } else {
+                    app.push("info", "baris sesi kosong");
                 }
             }
         }
