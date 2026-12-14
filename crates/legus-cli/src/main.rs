@@ -12,9 +12,21 @@ use uuid::Uuid;
 #[derive(Parser, Debug)]
 #[command(author, version, about = "CLI agen coding Rust dengan dukungan multi-provider LLM", long_about = None)]
 struct Cli {
-    /// Jalankan agent dengan satu prompt (non-interaktif)
+    /// Nama provider (misal: groq, openai, ollama)
+    #[arg(long, short = 'p', global = true)]
+    provider: Option<String>,
+
+    /// ID sesi yang dipakai atau dilanjutkan
+    #[arg(long, global = true)]
+    session: Option<String>,
+
+    /// Lanjutkan sesi yang terakhir dipakai
+    #[arg(long = "continue", short = 'c', global = true)]
+    continue_last: bool,
+
+    /// Tanpa subcommand, Legus langsung membuka TUI.
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
 }
 
 #[derive(clap::Subcommand, Debug)]
@@ -24,14 +36,6 @@ enum Commands {
         /// Promt untuk dijalankan oleh agent
         prompt: String,
 
-        /// Nama provider yang digunakan (misal: openai, ollama)
-        #[arg(long, short = 'p')]
-        provider: Option<String>,
-
-        /// ID sesi untuk dilanjutkan (jika tidak ada, sesi baru dibuat)
-        #[arg(long)]
-        session: Option<String>,
-
         /// Tampilkan teks secara streaming ke stderr saat respons berjalan
         #[arg(long)]
         stream: bool,
@@ -39,26 +43,10 @@ enum Commands {
         /// Izinkan agent menjalankan perintah shell tanpa konfirmasi
         #[arg(long)]
         allow_shell: bool,
-
-        /// Lanjutkan sesi yang terakhir dipakai
-        #[arg(long = "continue", short = 'c')]
-        continue_last: bool,
     },
 
-    /// Jalankan TUI interaktif
-    Tui {
-        /// Nama provider yang digunakan (misal: openai, ollama)
-        #[arg(long, short = 'p')]
-        provider: Option<String>,
-
-        /// ID sesi untuk dimuat
-        #[arg(long)]
-        session: Option<String>,
-
-        /// Lanjutkan sesi yang terakhir dipakai
-        #[arg(long = "continue", short = 'c')]
-        continue_last: bool,
-    },
+    /// Jalankan TUI interaktif (sama dengan menjalankan legus tanpa argumen)
+    Tui,
 
     /// Batalkan perubahan berkas terakhir
     Undo,
@@ -88,21 +76,25 @@ async fn main() -> Result<()> {
     // Inisialisasi tool registry
     let tool_registry = default_tool_registry();
 
-    match cli.command {
-        Commands::Run { prompt, provider, session, stream, allow_shell, continue_last } => {
-            // Muat pesan dari sesi yang ada
-            let sid = if let Some(id) = session.clone() {
-                id
-            } else if continue_last {
-                session_store
-                    .list_sessions()?
-                    .into_iter()
-                    .next()
-                    .map(|(id, _)| id)
-                    .unwrap_or_else(|| Uuid::new_v4().to_string())
-            } else {
-                Uuid::new_v4().to_string()
-            };
+    // Sesi efektif: --session, atau --continue, atau baru.
+    let resume: Option<String> = if let Some(id) = cli.session.clone() {
+        Some(id)
+    } else if cli.continue_last {
+        session_store.list_sessions()?.into_iter().next().map(|(id, _)| id)
+    } else {
+        None
+    };
+
+    let Some(command) = cli.command else {
+        // `legus` tanpa argumen: buka TUI seperti opencode/crush.
+        return legus_tui::run(cli.provider.as_deref(), resume.as_deref()).await;
+    };
+
+    match command {
+        Commands::Run { prompt, stream, allow_shell } => {
+            let sid = resume
+                .clone()
+                .unwrap_or_else(|| Uuid::new_v4().to_string());
 
             // Pastikan sesi sudah ada di database
             session_store.ensure_session(&sid)?;
@@ -140,7 +132,7 @@ async fn main() -> Result<()> {
 
             let run_result = run_agent(
                 &prompt,
-                provider.as_deref(),
+                cli.provider.as_deref(),
                 &registry,
                 &config,
                 messages,
@@ -187,16 +179,7 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
-        Commands::Tui { provider, session, continue_last } => {
-            let sid = if session.is_some() {
-                session.clone()
-            } else if continue_last {
-                session_store.list_sessions()?.into_iter().next().map(|(id, _)| id)
-            } else {
-                None
-            };
-            legus_tui::run(provider.as_deref(), sid.as_deref()).await
-        }
+        Commands::Tui => legus_tui::run(cli.provider.as_deref(), resume.as_deref()).await,
         Commands::Undo => {
             match legus_tools::undo_last() {
                 Ok(msg) => println!("{msg}"),
