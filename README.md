@@ -121,6 +121,7 @@ legus -p groq --continue
 #   /                      menu perintah
 #   /settings              atur provider, model, dan tampilan
 #   /sessions              daftar sesi, enter untuk membuka
+#   ctrl+k                 palette perintah (cari dan jalankan)
 #   tab                    ganti mode plan/build
 #   esc                    batalkan agen yang berjalan
 #   pgup / pgdn / home / end   gulir riwayat

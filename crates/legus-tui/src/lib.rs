@@ -33,6 +33,7 @@ mod theme {
     pub const TEXT: Color = Color::Rgb(230, 230, 230);
     pub const DIM: Color = Color::Rgb(122, 122, 122);
     pub const WARN: Color = Color::Rgb(229, 192, 123);
+    pub const TRACK: Color = Color::Rgb(70, 70, 70);
 }
 
 /// Satu baris percakapan yang sudah selesai.
@@ -161,6 +162,39 @@ fn mask_key(key: &str) -> String {
     format!("{head}••••{tail}")
 }
 
+/// Palette perintah (ctrl+k).
+struct PaletteState {
+    items: Vec<(String, String)>, // (perintah, keterangan)
+    sel: usize,
+    query: String,
+}
+
+impl PaletteState {
+    fn build() -> Self {
+        let items = COMMANDS
+            .iter()
+            .map(|(c, d)| ((*c).to_string(), (*d).to_string()))
+            .collect();
+        Self {
+            items,
+            sel: 0,
+            query: String::new(),
+        }
+    }
+
+    fn filtered(&self) -> Vec<(String, String)> {
+        self.items
+            .iter()
+            .filter(|(c, d)| {
+                self.query.is_empty()
+                    || c.contains(&self.query)
+                    || d.contains(&self.query)
+            })
+            .cloned()
+            .collect()
+    }
+}
+
 /// Daftar sesi tersimpan.
 struct SessionList {
     items: Vec<(String, String, String)>, // id, judul, waktu
@@ -279,6 +313,7 @@ enum Modal {
     ProviderForm(Box<ProviderForm>),
     ModelPicker(Box<ModelPicker>),
     Sessions(SessionList),
+    Palette(PaletteState),
     Confirm(Confirm),
 }
 
@@ -606,6 +641,8 @@ fn render(app: &App, terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> R
                 Span::styled("commands   ", Style::default().fg(theme::DIM)),
                 Span::styled("esc ", Style::default().fg(theme::ACCENT)),
                 Span::styled("cancel   ", Style::default().fg(theme::DIM)),
+                Span::styled("ctrl+k ", Style::default().fg(theme::ACCENT)),
+                Span::styled("perintah   ", Style::default().fg(theme::DIM)),
                 Span::styled("F1 ", Style::default().fg(theme::ACCENT)),
                 Span::styled("help", Style::default().fg(theme::DIM)),
             ]))
@@ -696,6 +733,7 @@ fn render(app: &App, terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> R
             }
             Some(Modal::ModelPicker(mp)) => draw_panel(f, &panel_model_picker(mp), parts[1].y),
             Some(Modal::Sessions(list)) => draw_panel(f, &panel_sessions(list), parts[1].y),
+            Some(Modal::Palette(p)) => draw_panel(f, &panel_palette(p), parts[1].y),
             Some(Modal::Confirm(c)) => draw_panel(f, &panel_confirm(c), parts[1].y),
             None => {}
         }
@@ -949,6 +987,26 @@ fn panel_model_picker(mp: &ModelPicker) -> Panel {
     }
 }
 
+fn panel_palette(p: &PaletteState) -> Panel {
+    let items: Vec<PanelItem> = p
+        .filtered()
+        .into_iter()
+        .map(|(c, d)| PanelItem {
+            section: None,
+            label: c,
+            value: d,
+        })
+        .collect();
+    Panel {
+        title: " Perintah".to_string(),
+        search: Some(p.query.clone()),
+        items,
+        sel: Some(p.sel),
+        note: None,
+        footer: vec![("enter", "jalankan"), ("ketik", "cari"), ("esc", "tutup")],
+    }
+}
+
 fn panel_sessions(list: &SessionList) -> Panel {
     let items: Vec<PanelItem> = list
         .items
@@ -1186,6 +1244,36 @@ fn handle_modal(
                         reopen = Some(Modal::Settings(SettingsState::build(app, config)));
                     }
                     None => mp.error = Some("ketik nama model atau pilih dari daftar".to_string()),
+                }
+            }
+            _ => {}
+        },
+        Modal::Palette(p) => match key.code {
+            KeyCode::Esc => keep = false,
+            KeyCode::Up => p.sel = p.sel.saturating_sub(1),
+            KeyCode::Down => {
+                let n = p.filtered().len();
+                if p.sel + 1 < n {
+                    p.sel += 1;
+                }
+            }
+            KeyCode::Backspace => {
+                p.query.pop();
+                p.sel = 0;
+            }
+            KeyCode::Char(c) if !ctrl => {
+                p.query.push(c);
+                p.sel = 0;
+            }
+            KeyCode::Enter => {
+                let filtered = p.filtered();
+                if let Some((cmd, _)) = filtered.get(p.sel.min(filtered.len().saturating_sub(1))) {
+                    app.input = cmd.clone();
+                    app.cursor = app.input.len();
+                    keep = false;
+                    run_command(app, sessions, &*registry, config);
+                } else {
+                    keep = false;
                 }
             }
             _ => {}
@@ -1481,6 +1569,26 @@ fn inline_spans(text: &str, base: Style) -> Vec<Span<'static>> {
     spans
 }
 
+/// Penggulung tipis di kolom paling kanan area percakapan.
+fn draw_scrollbar(f: &mut ratatui::Frame, area: Rect, total: usize, scroll: u16) {
+    let h = area.height as usize;
+    if h == 0 || total <= h {
+        return;
+    }
+    let thumb = (h * h / total).max(1);
+    let max_scroll = total - h;
+    let start = (scroll as usize * (h - thumb)) / max_scroll.max(1);
+
+    let buf = f.buffer_mut();
+    let x = area.right().saturating_sub(1);
+    for row in 0..h {
+        let inside = row >= start && row < start + thumb;
+        let cell = buf.get_mut(x, area.y + row as u16);
+        cell.set_symbol(if inside { "█" } else { "│" });
+        cell.set_fg(if inside { theme::DIM } else { theme::TRACK });
+    }
+}
+
 /// Bungkus teks per kata agar setiap baris muat, termasuk baris berspasi.
 fn wrap_text(text: &str, avail: usize) -> Vec<String> {
     let avail = avail.max(8);
@@ -1589,6 +1697,11 @@ fn render_chat(f: &mut ratatui::Frame, app: &App, area: Rect) {
     let total = para.line_count(area.width);
     let scroll = scroll_offset(total, area.height as usize, app.scroll_back);
     f.render_widget(para.scroll((scroll, 0)), area);
+
+    // Penggulung di tepi kanan bila isi melebihi tinggi layar.
+    if total > area.height as usize && area.height > 0 {
+        draw_scrollbar(f, area, total, scroll);
+    }
 }
 
 
@@ -1745,6 +1858,9 @@ fn handle_key(
 
     match key.code {
         KeyCode::F(1) => app.modals.push(Modal::Help),
+        KeyCode::Char('k') if ctrl => {
+            app.modals.push(Modal::Palette(PaletteState::build()))
+        }
         KeyCode::Char('c') if ctrl => app.quit = true,
         KeyCode::Char('d') if ctrl => app.quit = true,
         KeyCode::Esc => {
