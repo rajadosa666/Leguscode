@@ -38,7 +38,8 @@ LSP, input gambar, proses latar, antrean prompt.
 | Hal | Keputusan |
 |---|---|
 | Ambang ringkasan konteks | Bisa diatur; bawaan **80%** dari batas konteks model |
-| Mode izin | Tiga mode: `ask`, `edit`, `all` (bukan ingat-per-tool) |
+| Mode izin | Tiga preset: `breeze`, `gale`, `hurricane` |
+| Istilah | "sandbox" diganti "batas folder"; tidak ada sandbox OS (diblacklist) |
 | Subagent | Selalu baca saja |
 | Checkpoint | Hanya pesan; berkas tetap lewat `legus undo` |
 | MCP | Desain di bawah dipakai dulu, diperbaiki menyusul |
@@ -77,30 +78,41 @@ daftar berkas yang pernah dibaca/ditulis.
 
 ---
 
-## 2. Tiga mode izin
+## 2. Tiga preset izin (breeze / gale / hurricane)
 
-**Tujuan**: satu pengaturan yang jelas, bukan izin yang menumpuk per tool.
+**Tujuan**: satu pilihan bernama, bukan izin yang menumpuk per tool.
 
 **Desain**
-- `ask` (bawaan): `write`, `edit`, dan `bash` selalu memunculkan panel y/n.
-- `edit`: `write`/`edit` langsung jalan; `bash` tetap bertanya.
-- `all`: semua jalan tanpa panel, termasuk `bash`. Status bar menampilkan
-  penanda merah `auto` selama mode ini aktif.
-- Mode disimpan di `App` (hilang saat keluar), diubah dari panel pengaturan
-  baris "Izin" dengan tombol kiri/kanan, atau `/permissions ask|edit|all`.
-- Panel izin tetap muncul pada mode `ask`/`edit`; tidak ada opsi "ingat".
+- Di dalamnya dua knop terpisah, seperti deepseek-harness: *approval*
+  (bertanya atau tidak) dan *batas folder* (boleh keluar direktori kerja atau
+  tidak). Preset membungkus keduanya menjadi satu pilihan.
+
+  | Preset | Approval | Batas folder |
+  |---|---|---|
+  | `breeze` (bawaan) | tanya `write`/`edit`/`bash` | ya |
+  | `gale` | `write`/`edit` langsung, `bash` tanya | ya |
+  | `hurricane` | semua langsung | tidak |
+
+- Status bar menampilkan preset aktif; `hurricane` berwarna merah.
+- Diubah dari panel pengaturan baris "Mode" atau `/mode breeze|gale|hurricane`.
+- Hanya berlaku selama sesi, tidak ditulis ke `legus.json`.
+
+**Batas folder**: pemeriksaan path pada tool berkas saja (menolak path absolut
+dan `..`). Ini kebijakan path, **bukan sandbox OS** — tidak ada seccomp,
+landlock, atau namespace, dan tidak akan ditambahkan.
 
 **Langkah**
-1. `enum PermissionMode` di runtime, diteruskan seperti `AgentMode`.
-2. Gate: putuskan perlu-tanya dari mode, bukan dari nama tool saja.
-3. Baris "Izin" di panel pengaturan + penanda di status bar.
-4. Perintah `/permissions`.
+1. `enum PermissionMode` di runtime dengan `asks_write()`, `asks_shell()`,
+   `free_paths()`.
+2. `ToolRegistry::execute` menerima izin path; `validate_path` menghormatinya.
+3. Gate runtime memakai preset, bukan nama tool saja.
+4. Baris "Mode" di panel pengaturan, penanda status bar, perintah `/mode`.
 
-**Uji**: mock provider meminta `write` pada tiap mode; pastikan `ask`
-meminta izin, `edit` dan `all` tidak.
+**Uji**: mock provider meminta `write` di tiap preset; `breeze` meminta izin,
+`gale`/`hurricane` tidak. Test path: `hurricane` menerima path absolut.
 
-**Risiko**: mode `all` membuat agen bisa menimpa berkas tanpa konfirmasi.
-Mitigasi: penanda merah di status bar dan tidak dipersist ke disk.
+**Risiko**: `hurricane` melepas dua penjaga sekaligus. Mitigasi: penanda merah,
+tidak dipersist, dan hanya berlaku untuk tool kita (shell bebas sejak awal).
 
 **Ukuran**: kecil.
 
