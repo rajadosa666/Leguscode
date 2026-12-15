@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use legus_config::AppConfig;
-use legus_provider::{DeltaFn, Message, ProviderRegistry, Tool, ToolFunction, Usage};
+use legus_provider::{DeltaFn, Message, Provider, ProviderRegistry, Tool, ToolFunction, Usage};
 use legus_tools::ToolRegistry;
 use tokio::sync::mpsc;
 
@@ -226,27 +226,56 @@ jangan menjalankan perintah shell. Rancang langkah lalu jelaskan rencananya.",
             let _ = tx.send(UiEvent::Status("thinking...".to_string()));
         }
 
-        // Potong riwayat pesan agar tidak melebihi batas context window.
-        if all_messages.len() > MAX_MESSAGES {
-            let system_messages: Vec<Message> = all_messages
-                .iter()
-                .filter(|m| m.role == "system")
-                .cloned()
-                .collect();
-            let other_messages: Vec<Message> = all_messages
-                .iter()
-                .filter(|m| m.role != "system")
-                .cloned()
-                .collect();
-            let keep = MAX_MESSAGES.saturating_sub(system_messages.len());
-            let mut trimmed: Vec<Message> =
-                other_messages.into_iter().rev().take(keep).rev().collect();
-            // Hasil tool tanpa pemanggil di depannya ditolak provider, jadi
-            // buang yang berada di awal jendela setelah pemotongan.
-            while trimmed.first().map(|m| m.role == "tool").unwrap_or(false) {
-                trimmed.remove(0);
+        // Ringkas riwayat bila melewati ambang konteks.
+        let budget = config.compact_at_tokens();
+        if estimate_tokens(&all_messages) > budget {
+            let keep_tail_chars = budget * 4 / 2;
+            let mut guard = 0;
+            while estimate_tokens(&all_messages) > budget && guard < 3 {
+                guard += 1;
+                let Some((sys, middle, tail)) =
+                    split_for_compaction(&all_messages, keep_tail_chars)
+                else {
+                    break;
+                };
+
+                if let Some(ref tx) = tx {
+                    let _ = tx.send(UiEvent::Status("meringkas konteks…".to_string()));
+                }
+
+                match summarize(provider, &middle).await {
+                    Ok(summary) => {
+                        let mut next = sys;
+                        next.push(Message::user(&format!(
+                            "[Ringkasan percakapan sebelumnya]\n{summary}"
+                        )));
+                        next.extend(tail);
+                        all_messages = next;
+                    }
+                    Err(_) => break,
+                }
             }
-            all_messages = system_messages.into_iter().chain(trimmed).collect();
+
+            // Cadangan bila ringkasan gagal: potong jumlah pesan seperti dulu.
+            if estimate_tokens(&all_messages) > budget && all_messages.len() > MAX_MESSAGES {
+                let system_messages: Vec<Message> = all_messages
+                    .iter()
+                    .filter(|m| m.role == "system")
+                    .cloned()
+                    .collect();
+                let other_messages: Vec<Message> = all_messages
+                    .iter()
+                    .filter(|m| m.role != "system")
+                    .cloned()
+                    .collect();
+                let keep = MAX_MESSAGES.saturating_sub(system_messages.len());
+                let mut trimmed: Vec<Message> =
+                    other_messages.into_iter().rev().take(keep).rev().collect();
+                while trimmed.first().map(|m| m.role == "tool").unwrap_or(false) {
+                    trimmed.remove(0);
+                }
+                all_messages = system_messages.into_iter().chain(trimmed).collect();
+            }
         }
 
         let on_delta: Option<DeltaFn<'_>> = if tx.is_some() {
@@ -457,6 +486,82 @@ jangan menjalankan perintah shell. Rancang langkah lalu jelaskan rencananya.",
     ))
 }
 
+/// Perkiraan jumlah token: empat karakter per token.
+pub fn estimate_tokens(messages: &[Message]) -> usize {
+    messages
+        .iter()
+        .map(|m| m.content.chars().count())
+        .sum::<usize>()
+        / 4
+}
+
+/// Bagi riwayat menjadi (awalan system, tengah, ekor).
+///
+/// Ekor dipertahankan apa adanya, tengah akan diganti ringkasan. Ekor tidak
+/// boleh dimulai dengan pesan `tool` karena hasil tool tanpa pemanggilnya
+/// ditolak provider.
+fn split_for_compaction(
+    messages: &[Message],
+    keep_tail_chars: usize,
+) -> Option<(Vec<Message>, Vec<Message>, Vec<Message>)> {
+    let sys_end = messages
+        .iter()
+        .take_while(|m| m.role == "system")
+        .count();
+    let (sys, rest) = messages.split_at(sys_end);
+    if rest.len() < 4 {
+        return None;
+    }
+
+    // Ambil ekor dari belakang sampai batas karakter.
+    let mut chars = 0usize;
+    let mut idx = rest.len();
+    while idx > 0 {
+        let c = rest[idx - 1].content.chars().count();
+        if chars + c > keep_tail_chars {
+            break;
+        }
+        chars += c;
+        idx -= 1;
+    }
+
+    while idx < rest.len() && rest[idx].role == "tool" {
+        idx += 1;
+    }
+    if idx == 0 || idx >= rest.len() {
+        return None;
+    }
+
+    let (middle, tail) = rest.split_at(idx);
+    if middle.is_empty() {
+        return None;
+    }
+    Some((sys.to_vec(), middle.to_vec(), tail.to_vec()))
+}
+
+/// Minta model meringkas potongan percakapan menjadi catatan kerja.
+async fn summarize(provider: &dyn Provider, middle: &[Message]) -> Result<String> {
+    let mut transcript = String::new();
+    for m in middle {
+        transcript.push_str(&m.role);
+        transcript.push_str(": ");
+        transcript.push_str(&ringkas(&m.content, 600));
+        transcript.push_str("\n");
+    }
+
+    let prompt = format!(
+        "Ringkas percakapan berikut menjadi catatan kerja: keputusan yang diambil, berkas yang disentuh, dan tugas yang belum selesai. Maksimal 12 baris.\n\n{transcript}"
+    );
+
+    let completion = provider
+        .chat_complete(&[Message::user(&prompt)], &[], None)
+        .await?;
+    completion
+        .text
+        .filter(|t| !t.trim().is_empty())
+        .ok_or_else(|| anyhow::anyhow!("ringkasan kosong"))
+}
+
 /// Potong teks panjang untuk ditampilkan di transkrip.
 fn ringkas(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
@@ -537,6 +642,8 @@ mod tests {
             providers: std::collections::HashMap::new(),
             default_provider: None,
             max_iterations: None,
+            max_context_tokens: None,
+            compact_at_percent: None,
         };
         let tools = default_tool_registry();
 
@@ -701,6 +808,120 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_estimate_tokens() {
+        let msgs = vec![Message::user(&"a".repeat(400))];
+        assert_eq!(estimate_tokens(&msgs), 100);
+    }
+
+    #[test]
+    fn test_split_keeps_system_and_avoids_leading_tool() {
+        let msgs = vec![
+            Message::system("sys"),
+            Message::user("awal"),
+            Message::assistant("jawaban"),
+            Message::tool("t1", "hasil"),
+            Message::user("akhir"),
+            Message::assistant("ok"),
+        ];
+        let (sys, middle, tail) = split_for_compaction(&msgs, 20).unwrap();
+        assert_eq!(sys.len(), 1);
+        assert!(!middle.is_empty());
+        assert_ne!(tail.first().map(|m| m.role.as_str()), Some("tool"));
+    }
+
+    #[test]
+    fn test_split_gives_up_on_short_history() {
+        let msgs = vec![Message::system("sys"), Message::user("a")];
+        assert!(split_for_compaction(&msgs, 100).is_none());
+    }
+
+    /// Provider yang menjawab permintaan ringkasan dan mencatatnya.
+    struct SummaryProvider {
+        saw_summary_prompt: Arc<AtomicUsize>,
+        saw_summary_message: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Provider for SummaryProvider {
+        fn name(&self) -> &str {
+            "summarymock"
+        }
+        async fn chat_complete(
+            &self,
+            messages: &[Message],
+            _t: &[Tool],
+            _d: Option<DeltaFn<'_>>,
+        ) -> Result<Completion> {
+            if messages.len() == 1 && messages[0].content.contains("Ringkas percakapan") {
+                self.saw_summary_prompt.fetch_add(1, Ordering::SeqCst);
+                return Ok(Completion {
+                    text: Some("RINGKASAN KERJA".to_string()),
+                    tool_calls: None,
+                    usage: None,
+                });
+            }
+            if messages
+                .iter()
+                .any(|m| m.content.contains("[Ringkasan percakapan sebelumnya]"))
+            {
+                self.saw_summary_message.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(Completion {
+                text: Some("done".to_string()),
+                tool_calls: None,
+                usage: None,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_context_is_compacted_before_request() {
+        let summary_prompts = Arc::new(AtomicUsize::new(0));
+        let summary_seen = Arc::new(AtomicUsize::new(0));
+        let registry = ProviderRegistry::from_providers(vec![Box::new(SummaryProvider {
+            saw_summary_prompt: summary_prompts.clone(),
+            saw_summary_message: summary_seen.clone(),
+        })]);
+
+        // Batas 4000 token (minimum), ambang 10% = 400 token = 1600 karakter.
+        let config = AppConfig {
+            providers: std::collections::HashMap::new(),
+            default_provider: None,
+            max_iterations: None,
+            max_context_tokens: Some(4_000),
+            compact_at_percent: Some(10),
+        };
+        let tools = default_tool_registry();
+        let long = "kata ".repeat(120); // ~600 karakter
+        let history = vec![
+            Message::user(&long),
+            Message::assistant(&long),
+            Message::user(&long),
+            Message::assistant(&long),
+        ];
+
+        let (text, all, _) = run_agent(
+            "lanjut",
+            Some("summarymock"),
+            &registry,
+            &config,
+            history,
+            &tools,
+            None,
+            PermissionMode::Breeze,
+            AgentMode::Build,
+            0,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(text, "done");
+        assert_eq!(summary_prompts.load(Ordering::SeqCst), 1, "ringkasan harus dipanggil");
+        assert_eq!(summary_seen.load(Ordering::SeqCst), 1, "pesan ringkasan harus terkirim");
+        assert!(all.iter().any(|m| m.content.contains("RINGKASAN KERJA")));
+    }
+
     #[tokio::test]
     async fn test_subagent_returns_result_to_parent() {
         let registry = ProviderRegistry::from_providers(vec![Box::new(TaskProvider)]);
@@ -708,6 +929,8 @@ mod tests {
             providers: std::collections::HashMap::new(),
             default_provider: None,
             max_iterations: None,
+            max_context_tokens: None,
+            compact_at_percent: None,
         };
         let tools = default_tool_registry();
         let (text, all, _) = run_agent(
@@ -767,6 +990,8 @@ mod tests {
             providers: std::collections::HashMap::new(),
             default_provider: None,
             max_iterations: None,
+            max_context_tokens: None,
+            compact_at_percent: None,
         };
         let tools = default_tool_registry();
         let (text, _, _) = run_agent(
@@ -793,6 +1018,8 @@ mod tests {
             providers: std::collections::HashMap::new(),
             default_provider: None,
             max_iterations: None,
+            max_context_tokens: None,
+            compact_at_percent: None,
         };
         let tools = default_tool_registry();
         let (text, _, _usage) = run_agent(
@@ -820,6 +1047,8 @@ mod tests {
             providers: std::collections::HashMap::new(),
             default_provider: None,
             max_iterations: None,
+            max_context_tokens: None,
+            compact_at_percent: None,
         };
         let tools = default_tool_registry();
         let (text, _, _usage) = run_agent(
@@ -870,6 +1099,8 @@ mod tests {
             providers: std::collections::HashMap::new(),
             default_provider: None,
             max_iterations: Some(3),
+            max_context_tokens: None,
+            compact_at_percent: None,
         };
         let tools = default_tool_registry();
 

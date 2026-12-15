@@ -79,12 +79,16 @@ Buat `legus.json` di direktori kerja:
     }
   },
   "default_provider": "groq",
-  "max_iterations": 10
+  "max_iterations": 10,
+  "max_context_tokens": 100000,
+  "compact_at_percent": 80
 }
 ```
 
 Field `type` wajib: `OpenAICompatible` atau `Anthropic`.
-`timeout_secs` dan `max_iterations` opsional.
+`timeout_secs`, `max_iterations`, `max_context_tokens`, dan `compact_at_percent`
+opsional. Riwayat diringkas otomatis saat pemakaian melewati
+`compact_at_percent` (bawaan 80) dari `max_context_tokens` (bawaan 100000).
 
 `legus.json` berisi API key, jadi sudah masuk `.gitignore`.
 

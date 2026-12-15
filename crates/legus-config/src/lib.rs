@@ -45,6 +45,12 @@ pub struct AppConfig {
     /// Batas iterasi agent loop. Default 10.
     #[serde(default)]
     pub max_iterations: Option<usize>,
+    /// Perkiraan batas konteks model dalam token. Default 100000.
+    #[serde(default)]
+    pub max_context_tokens: Option<usize>,
+    /// Persen batas konteks saat riwayat diringkas. Default 80.
+    #[serde(default)]
+    pub compact_at_percent: Option<u8>,
 }
 
 
@@ -54,6 +60,8 @@ impl Default for AppConfig {
             providers: HashMap::new(),
             default_provider: None,
             max_iterations: None,
+            max_context_tokens: None,
+            compact_at_percent: None,
         }
     }
 }
@@ -118,6 +126,17 @@ impl AppConfig {
         self.max_iterations.unwrap_or(10)
     }
 
+    /// Batas konteks yang berlaku, dalam token.
+    pub fn max_context_tokens(&self) -> usize {
+        self.max_context_tokens.unwrap_or(100_000).max(4_000)
+    }
+
+    /// Ambang ringkasan dalam token (persen dari batas konteks).
+    pub fn compact_at_tokens(&self) -> usize {
+        let pct = self.compact_at_percent.unwrap_or(80).clamp(10, 95) as usize;
+        self.max_context_tokens() * pct / 100
+    }
+
     /// Dapatkan provider default atau pertama yang tersedia.
     pub fn default_provider_name(&self) -> Option<&str> {
         self.default_provider
@@ -152,6 +171,8 @@ mod tests {
             providers,
             default_provider: Some("groq".to_string()),
             max_iterations: Some(7),
+            max_context_tokens: None,
+            compact_at_percent: None,
         };
         cfg.save_to(&path).unwrap();
 
@@ -163,6 +184,26 @@ mod tests {
         assert_eq!(p.timeout_secs, Some(30));
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_compact_threshold_defaults_to_80_percent() {
+        let cfg = AppConfig::default();
+        assert_eq!(cfg.max_context_tokens(), 100_000);
+        assert_eq!(cfg.compact_at_tokens(), 80_000);
+    }
+
+    #[test]
+    fn test_compact_threshold_is_clamped() {
+        let cfg = AppConfig {
+            providers: HashMap::new(),
+            default_provider: None,
+            max_iterations: None,
+            max_context_tokens: Some(10_000),
+            compact_at_percent: Some(99),
+        };
+        // 99% dijepit ke 95%.
+        assert_eq!(cfg.compact_at_tokens(), 9_500);
     }
 
     #[test]
@@ -205,6 +246,8 @@ mod tests {
             providers,
             default_provider: Some("ollama".to_string()),
             max_iterations: None,
+            max_context_tokens: None,
+            compact_at_percent: None,
         };
 
         assert_eq!(config.default_provider_name(), Some("ollama"));
@@ -214,6 +257,8 @@ mod tests {
             providers: config.providers.clone(),
             default_provider: None,
             max_iterations: None,
+            max_context_tokens: None,
+            compact_at_percent: None,
         };
         let first = config_no_default.default_provider_name();
         assert!(first.is_some());
@@ -239,6 +284,8 @@ mod tests {
             providers,
             default_provider: None,
             max_iterations: None,
+            max_context_tokens: None,
+            compact_at_percent: None,
         };
         assert!(config.provider("test").is_some());
         assert!(config.provider("nonexistent").is_none());

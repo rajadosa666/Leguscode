@@ -16,12 +16,12 @@ Sudah berjalan:
   tambah/ubah/hapus provider dari panel pengaturan.
 - Token dan biaya, `AGENTS.md`, `@berkas`, markdown ringan, stempel waktu.
 - Subagent lewat tool `task`: konteks terpisah, mode baca, kedalaman 1.
+- Ringkasan konteks otomatis di 80% batas (bisa diatur), menjaga pasangan tool.
 - `legus undo` untuk satu perubahan berkas terakhir.
 - TUI: panel seragam, palette `ctrl+k`, penggulung, pilihan aksen.
 - CI Windows (build + 57 test) dan paket npm `@wahanggaaa/legus`.
 
-Belum ada: ringkasan konteks, izin yang diingat, MCP, checkpoint percakapan,
-LSP, input gambar, proses latar, antrean prompt.
+Belum ada: MCP, checkpoint percakapan, LSP, input gambar, proses latar.
 
 ## Prinsip
 
@@ -46,7 +46,7 @@ LSP, input gambar, proses latar, antrean prompt.
 | LSP | Bahasa pertama: Rust |
 | Urutan | Ringkasan konteks -> mode izin -> checkpoint -> MCP -> LSP |
 
-## 1. Ringkasan konteks (compaction)
+## 1. Ringkasan konteks (compaction) — SELESAI
 
 **Tujuan**: percakapan panjang tidak kehilangan keputusan penting dan tidak
 melebihi jendela konteks model.
