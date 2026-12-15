@@ -8,7 +8,7 @@ use crossterm::terminal::{
 };
 use legus_config::{AppConfig, ProviderConfig, ProviderType};
 use legus_provider::{Message, ProviderRegistry, Usage};
-use legus_runtime::{default_tool_registry, run_agent, AgentMode, UiEvent};
+use legus_runtime::{default_tool_registry, run_agent, AgentMode, PermissionMode, UiEvent};
 use legus_session::SessionStore;
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -90,6 +90,7 @@ enum SettingAction {
     ModelPicker,
     ToggleAnim,
     Accent,
+    CyclePerm,
     AddProvider,
     DeleteProvider,
 }
@@ -301,6 +302,12 @@ impl SettingsState {
                 action: SettingAction::DeleteProvider,
             },
             SettingItem {
+                section: Some("Izin"),
+                label: "Mode",
+                value: app.perms.name().to_string(),
+                action: SettingAction::CyclePerm,
+            },
+            SettingItem {
                 section: Some("Umum"),
                 label: "Max iterasi",
                 value: config.max_iterations().to_string(),
@@ -376,6 +383,7 @@ struct App {
     modals: Vec<Modal>,
     animations: bool,
     mode: AgentMode,
+    perms: PermissionMode,
     /// Waktu mulai permintaan yang sedang berjalan.
     started: Option<std::time::Instant>,
     /// Sesi milik permintaan yang sedang berjalan.
@@ -425,6 +433,7 @@ impl App {
             modals: Vec::new(),
             animations: true,
             mode: AgentMode::Build,
+            perms: PermissionMode::Breeze,
             started: None,
             run_session: None,
             sidebar: true,
@@ -545,12 +554,13 @@ fn file_candidates() -> Vec<String> {
     out
 }
 
-const COMMANDS: [(&str, &str); 9] = [
+const COMMANDS: [(&str, &str); 10] = [
     ("/help", "daftar perintah dan tombol"),
     ("/settings", "atur provider, model, dan tampilan"),
     ("/status", "provider, tool, sesi, token"),
     ("/clear", "hapus riwayat sesi ini"),
     ("/model", "ganti provider: /model <nama>"),
+    ("/mode", "preset izin: breeze, gale, hurricane"),
     ("/undo", "batalkan perubahan berkas terakhir"),
     ("/sessions", "daftar sesi tersimpan"),
     ("/new", "mulai sesi baru"),
@@ -643,17 +653,20 @@ fn render(app: &mut App, terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) 
             AgentMode::Plan => ("plan", theme::WARN),
             AgentMode::Build => ("build", theme::accent()),
         };
+        let perm_color = if app.perms == PermissionMode::Hurricane {
+            Color::Rgb(224, 108, 117)
+        } else {
+            theme::DIM
+        };
+        let dot = || Span::styled(" · ", Style::default().fg(theme::DIM));
         let meta = Line::from(vec![
-            Span::styled(
-                format!("{mode_label} "),
-                Style::default().fg(mode_color),
-            ),
-            Span::styled("legus", Style::default().fg(theme::TEXT)),
-            Span::styled(format!("  {}", app.model), Style::default().fg(theme::TEXT)),
-            Span::styled(
-                format!("  {}", app.provider),
-                Style::default().fg(theme::DIM),
-            ),
+            Span::styled(mode_label, Style::default().fg(mode_color)),
+            dot(),
+            Span::styled(app.perms.name(), Style::default().fg(perm_color)),
+            dot(),
+            Span::styled(app.model.clone(), Style::default().fg(theme::TEXT)),
+            dot(),
+            Span::styled(app.provider.clone(), Style::default().fg(theme::DIM)),
         ]);
 
         f.render_widget(
@@ -1424,6 +1437,20 @@ fn apply_change(
             config.max_iterations = Some(next as usize);
             let _ = config.save();
             st.items[idx].value = next.to_string();
+        }
+        SettingAction::CyclePerm => {
+            let order = [
+                PermissionMode::Breeze,
+                PermissionMode::Gale,
+                PermissionMode::Hurricane,
+            ];
+            let cur = order
+                .iter()
+                .position(|m| *m == app.perms)
+                .unwrap_or(0) as i32;
+            let next = order[((cur + dir).rem_euclid(3)) as usize];
+            app.perms = next;
+            st.items[idx].value = next.name().to_string();
         }
         SettingAction::Accent => {
             let n = theme::ACCENTS.len() as i32;
@@ -2293,6 +2320,16 @@ fn run_command(app: &mut App, sessions: &mut SessionStore, registry: &Arc<Provid
             );
             app.push("info", &info);
         }
+        "/mode" => {
+            if arg.is_empty() {
+                app.push("info", &format!("preset izin: {}", app.perms.name()));
+            } else if let Some(p) = PermissionMode::parse(arg) {
+                app.perms = p;
+                app.push("info", &format!("preset izin: {}", p.name()));
+            } else {
+                app.push("info", "preset tidak dikenal. Pilih breeze, gale, atau hurricane.");
+            }
+        }
         "/undo" => match legus_tools::undo_last() {
             Ok(m) => app.push("info", &m),
             Err(e) => app.push("info", &format!("{e}")),
@@ -2345,6 +2382,7 @@ fn send_prompt(
     let config2 = config.clone();
     let provider = app.provider.clone();
     let mode = app.mode;
+    let perms = app.perms;
 
     app.task = Some(tokio::spawn(async move {
         match run_agent(
@@ -2355,7 +2393,7 @@ fn send_prompt(
             history,
             &tools2,
             Some(tx2.clone()),
-            false,
+            perms,
             mode,
             0,
         )

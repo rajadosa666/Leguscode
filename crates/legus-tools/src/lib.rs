@@ -20,12 +20,15 @@ pub struct ToolDef {
 }
 
 /// Fungsi eksekusi tool.
-type ToolFn = Box<dyn Fn(Value) -> Result<ToolResult> + Send + Sync>;
+type ToolFn = Box<dyn Fn(Value, bool) -> Result<ToolResult> + Send + Sync>;
 
 /// Validasi path: hanya izinkan path relatif di dalam working directory.
 /// Tolak absolute path dan path yang mengandung `..`.
-fn validate_path(path: &str) -> Result<PathBuf> {
+fn validate_path(path: &str, allow_outside: bool) -> Result<PathBuf> {
     let p = PathBuf::from(path);
+    if allow_outside {
+        return Ok(p);
+    }
 
     // Tolak path absolut. `has_root()` juga menangkap path berakar tanpa
     // drive seperti "/etc/passwd" dan "\Windows\x" yang di Windows
@@ -78,23 +81,29 @@ impl ToolRegistry {
     }
 
     /// Eksekusi tool berdasarkan nama dan argumen JSON.
-    pub fn execute(&self, name: &str, arguments: Value) -> Result<ToolResult> {
+    /// Jalankan tool. `allow_outside` melepas batas folder untuk tool berkas.
+    pub fn execute(
+        &self,
+        name: &str,
+        arguments: Value,
+        allow_outside: bool,
+    ) -> Result<ToolResult> {
         let handler = self
             .handlers
             .get(name)
             .ok_or_else(|| anyhow::anyhow!("Tool '{name}' tidak terdaftar"))?;
-        handler(arguments)
+        handler(arguments, allow_outside)
     }
 }
 
 // Built-in tools MVP: read, write, edit, grep, ls, bash
 
-fn read_file(args: Value) -> Result<ToolResult> {
+fn read_file(args: Value, allow_outside: bool) -> Result<ToolResult> {
     let path = args
         .get("path")
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow::anyhow!("'path' diperlukan untuk tool read"))?;
-    let p = validate_path(path)?;
+    let p = validate_path(path, allow_outside)?;
     let content = std::fs::read_to_string(&p)
         .with_context(|| format!("Gagal membaca {}", p.display()))?;
     Ok(ToolResult {
@@ -207,7 +216,7 @@ fn undo_last_at(log: &str) -> Result<String> {
     Ok(format!("Dibatalkan: {path}"))
 }
 
-fn write_file(args: Value) -> Result<ToolResult> {
+fn write_file(args: Value, allow_outside: bool) -> Result<ToolResult> {
     let path = args
         .get("path")
         .and_then(|v| v.as_str())
@@ -216,7 +225,7 @@ fn write_file(args: Value) -> Result<ToolResult> {
         .get("content")
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow::anyhow!("'content' diperlukan untuk tool write"))?;
-    let p = validate_path(path)?;
+    let p = validate_path(path, allow_outside)?;
     if let Some(parent) = p.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("Gagal membuat direktori {}", parent.display()))?;
@@ -297,7 +306,7 @@ fn replace_fuzzy(content: &str, old: &str, new: &str) -> Option<String> {
     None
 }
 
-fn edit_file(args: Value) -> Result<ToolResult> {
+fn edit_file(args: Value, allow_outside: bool) -> Result<ToolResult> {
     let path = args
         .get("path")
         .and_then(|v| v.as_str())
@@ -310,7 +319,7 @@ fn edit_file(args: Value) -> Result<ToolResult> {
         .get("new_string")
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow::anyhow!("'new_string' diperlukan untuk tool edit"))?;
-    let p = validate_path(path)?;
+    let p = validate_path(path, allow_outside)?;
 
     let mut content = std::fs::read_to_string(&p)
         .with_context(|| format!("Gagal membaca {}", p.display()))?;
@@ -333,12 +342,12 @@ fn edit_file(args: Value) -> Result<ToolResult> {
     Ok(ToolResult { success: true, output: out })
 }
 
-fn list_dir(args: Value) -> Result<ToolResult> {
+fn list_dir(args: Value, allow_outside: bool) -> Result<ToolResult> {
     let path = args
         .get("path")
         .and_then(|v| v.as_str())
         .unwrap_or(".");
-    let p = validate_path(path)?;
+    let p = validate_path(path, allow_outside)?;
     let mut entries: Vec<String> = std::fs::read_dir(&p)
         .with_context(|| format!("Gagal membaca direktori {}", p.display()))?
         .filter_map(|e| e.ok())
@@ -351,13 +360,13 @@ fn list_dir(args: Value) -> Result<ToolResult> {
     })
 }
 
-fn grep_files(args: Value) -> Result<ToolResult> {
+fn grep_files(args: Value, allow_outside: bool) -> Result<ToolResult> {
     let pattern = args
         .get("pattern")
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow::anyhow!("'pattern' diperlukan untuk tool grep"))?;
     let path = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
-    let p = validate_path(path)?;
+    let p = validate_path(path, allow_outside)?;
 
     let re = regex::Regex::new(pattern).map_err(|e| anyhow::anyhow!("Regex tidak valid: {e}"))?;
     let mut results: Vec<String> = Vec::new();
@@ -419,7 +428,7 @@ fn grep_files(args: Value) -> Result<ToolResult> {
 /// remote sengaja tidak ada di daftar.
 const GIT_ALLOWED: [&str; 8] = ["status", "diff", "log", "show", "add", "commit", "branch", "rev-parse"];
 
-fn git_tool(args: Value) -> Result<ToolResult> {
+fn git_tool(args: Value, _allow_outside: bool) -> Result<ToolResult> {
     let list = args
         .get("args")
         .and_then(|v| v.as_array())
@@ -499,7 +508,7 @@ pub fn shell_command() -> (&'static str, &'static str) {
 
 /// Jalankan perintah shell. Pemeriksaan izin dilakukan di runtime sebelum
 /// fungsi ini dipanggil.
-fn run_bash(args: Value) -> Result<ToolResult> {
+fn run_bash(args: Value, _allow_outside: bool) -> Result<ToolResult> {
     let command = args
         .get("command")
         .and_then(|v| v.as_str())
@@ -549,7 +558,7 @@ fn is_skipped_path(path: &str) -> bool {
 }
 
 /// Cari berkas berdasarkan pola glob, misal `**/*.rs`.
-fn glob_tool(args: Value) -> Result<ToolResult> {
+fn glob_tool(args: Value, _allow_outside: bool) -> Result<ToolResult> {
     let pattern = args
         .get("pattern")
         .and_then(|v| v.as_str())
@@ -679,7 +688,7 @@ pub fn default_tools() -> ToolRegistry {
                 "required": ["description", "prompt"]
             }),
         },
-        Box::new(|_| Err(anyhow::anyhow!("tool task dijalankan oleh agent runtime"))),
+        Box::new(|_, _| Err(anyhow::anyhow!("tool task dijalankan oleh agent runtime"))),
     );
 
     registry.register(
@@ -814,7 +823,7 @@ mod tests {
 
     #[test]
     fn test_glob_finds_rust_files_and_skips_target() {
-        let r = glob_tool(serde_json::json!({"pattern": "**/*.rs"})).unwrap();
+        let r = glob_tool(serde_json::json!({"pattern": "**/*.rs"}), false).unwrap();
         assert!(r.success);
         // Test berjalan di direktori crate, jadi path relatif ke sana.
         assert!(r.output.contains("lib.rs"), "output: {}", r.output);
@@ -831,14 +840,14 @@ mod tests {
 
     #[test]
     fn test_glob_includes_directories() {
-        let r = glob_tool(serde_json::json!({"pattern": "*"})).unwrap();
+        let r = glob_tool(serde_json::json!({"pattern": "*"}), false).unwrap();
         assert!(r.success);
         assert!(r.output.contains("src"), "output: {}", r.output);
     }
 
     #[test]
     fn test_glob_rejects_bad_pattern() {
-        let r = glob_tool(serde_json::json!({"pattern": "["}));
+        let r = glob_tool(serde_json::json!({"pattern": "["}), false);
         assert!(r.is_err());
     }
 
@@ -854,40 +863,40 @@ mod tests {
 
     #[test]
     fn test_bash_rejects_blocked_command() {
-        let r = run_bash(serde_json::json!({"command": "rm -rf /"}));
+        let r = run_bash(serde_json::json!({"command": "rm -rf /"}), false);
         assert!(r.is_err());
         assert!(r.unwrap_err().to_string().contains("berbahaya"));
     }
 
     #[test]
     fn test_bash_runs_plain_command() {
-        let r = run_bash(serde_json::json!({"command": "echo halo"})).unwrap();
+        let r = run_bash(serde_json::json!({"command": "echo halo"}), false).unwrap();
         assert!(r.success);
         assert!(r.output.contains("halo"));
     }
 
     #[test]
     fn test_git_rejects_disallowed_subcommand() {
-        let r = git_tool(serde_json::json!({"args": ["push", "origin", "main"]}));
+        let r = git_tool(serde_json::json!({"args": ["push", "origin", "main"]}), false);
         assert!(r.is_err());
         assert!(r.unwrap_err().to_string().contains("tidak diizinkan"));
     }
 
     #[test]
     fn test_git_rejects_shell_metacharacters() {
-        let r = git_tool(serde_json::json!({"args": ["status", ";rm -rf /"]}));
+        let r = git_tool(serde_json::json!({"args": ["status", ";rm -rf /"]}), false);
         assert!(r.is_err());
     }
 
     #[test]
     fn test_git_status_runs_in_repo() {
-        let r = git_tool(serde_json::json!({"args": ["rev-parse", "--is-inside-work-tree"]})).unwrap();
+        let r = git_tool(serde_json::json!({"args": ["rev-parse", "--is-inside-work-tree"]}), false).unwrap();
         assert!(r.output.contains("true"));
     }
 
     #[test]
     fn test_validate_path_rejects_absolute() {
-        let result = validate_path("/etc/passwd");
+        let result = validate_path("/etc/passwd", false);
         assert!(result.is_err());
     }
 
@@ -895,35 +904,42 @@ mod tests {
     fn test_validate_path_rejects_rooted_paths() {
         // Di Windows, "/etc/passwd" tidak dianggap absolut oleh
         // is_absolute() tetapi tetap berakar ke drive aktif.
-        assert!(validate_path("/etc/passwd").is_err());
+        assert!(validate_path("/etc/passwd", false).is_err());
         if cfg!(target_os = "windows") {
-            assert!(validate_path(r"\Windows\system.ini").is_err());
-            assert!(validate_path(r"C:\Windows\system.ini").is_err());
+            assert!(validate_path(r"\Windows\system.ini", false).is_err());
+            assert!(validate_path(r"C:\Windows\system.ini", false).is_err());
         }
     }
 
     #[test]
+    fn test_validate_path_allows_outside_when_permitted() {
+        // Preset hurricane melepas batas folder.
+        assert!(validate_path("/etc/hosts", true).is_ok());
+        assert!(validate_path("../luar.txt", true).is_ok());
+    }
+
+    #[test]
     fn test_validate_path_rejects_parent_dir() {
-        let result = validate_path("../etc/passwd");
+        let result = validate_path("../etc/passwd", false);
         assert!(result.is_err());
     }
 
     #[test]
     fn test_validate_path_rejects_nested_parent_dir() {
-        let result = validate_path("foo/../../etc/passwd");
+        let result = validate_path("foo/../../etc/passwd", false);
         assert!(result.is_err());
     }
 
     #[test]
     fn test_validate_path_allows_relative() {
-        let result = validate_path("foo/bar.txt");
+        let result = validate_path("foo/bar.txt", false);
         assert!(result.is_ok());
         assert_eq!(result.unwrap(), PathBuf::from("foo/bar.txt"));
     }
 
     #[test]
     fn test_validate_path_allows_current_dir() {
-        let result = validate_path(".");
+        let result = validate_path(".", false);
         assert!(result.is_ok());
     }
 }

@@ -47,6 +47,10 @@ enum Commands {
         /// Mode plan: hanya membaca, tanpa mengubah berkas
         #[arg(long)]
         plan: bool,
+
+        /// Preset izin: breeze, gale, atau hurricane
+        #[arg(long, value_name = "preset")]
+        permissions: Option<String>,
     },
 
     /// Jalankan TUI interaktif (sama dengan menjalankan legus tanpa argumen)
@@ -95,7 +99,7 @@ async fn main() -> Result<()> {
     };
 
     match command {
-        Commands::Run { prompt, stream, allow_shell, plan } => {
+        Commands::Run { prompt, stream, allow_shell, plan, permissions } => {
             let sid = resume
                 .clone()
                 .unwrap_or_else(|| Uuid::new_v4().to_string());
@@ -142,7 +146,14 @@ async fn main() -> Result<()> {
                 messages,
                 &tool_registry,
                 tx,
-                allow_shell,
+                if allow_shell {
+                    legus_runtime::PermissionMode::Hurricane
+                } else {
+                    permissions
+                        .as_deref()
+                        .and_then(legus_runtime::PermissionMode::parse)
+                        .unwrap_or(legus_runtime::PermissionMode::Breeze)
+                },
                 if plan {
                     legus_runtime::AgentMode::Plan
                 } else {

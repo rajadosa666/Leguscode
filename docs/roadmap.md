@@ -78,7 +78,7 @@ daftar berkas yang pernah dibaca/ditulis.
 
 ---
 
-## 2. Tiga preset izin (breeze / gale / hurricane)
+## 2. Tiga preset izin (breeze / gale / hurricane) — SELESAI
 
 **Tujuan**: satu pilihan bernama, bukan izin yang menumpuk per tool.
 

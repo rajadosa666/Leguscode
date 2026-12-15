@@ -19,6 +19,8 @@ CLI agent coding berbahasa Rust. Satu agent loop, banyak provider LLM.
 - Riwayat percakapan disimpan di SQLite (`legus.db`)
 - Mode plan (hanya membaca) dan build (boleh mengubah), `tab` di TUI atau
   `--plan` di CLI. Mode plan menolak write/edit/bash.
+- Preset izin `breeze` (tanya semua), `gale` (edit bebas, shell tanya),
+  `hurricane` (tanpa tanya, path boleh keluar folder). CLI: `--permissions`.
 - Konfirmasi izin sebelum write/edit/bash dari TUI, dengan panel `y/n`.
 - Sidebar sesi di kiri, `ctrl+b` membuka/menutup.
 - Pilihan warna aksen (biru, ungu, hijau, oranye, merah) dari pengaturan.
@@ -127,6 +129,7 @@ legus -p groq --continue
 #   ctrl+b                 tampilkan/sembunyikan sidebar sesi
 #   roda mouse             gulir percakapan; klik sidebar untuk pindah sesi
 #   tab                    ganti mode plan/build
+#   /mode breeze|gale|hurricane   preset izin
 #   esc                    batalkan agen yang berjalan
 #   pgup / pgdn / home / end   gulir riwayat
 #   f1                     bantuan

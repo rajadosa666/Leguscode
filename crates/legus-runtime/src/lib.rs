@@ -45,6 +45,51 @@ impl AgentMode {
     }
 }
 
+/// Preset izin. Membungkus dua knop: approval dan batas folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionMode {
+    /// Tanya semua; path terbatas di folder kerja.
+    Breeze,
+    /// Tulis/edit langsung; shell tetap tanya; path terbatas.
+    Gale,
+    /// Tanpa tanya; path boleh keluar folder.
+    Hurricane,
+}
+
+impl PermissionMode {
+    pub fn name(&self) -> &'static str {
+        match self {
+            PermissionMode::Breeze => "breeze",
+            PermissionMode::Gale => "gale",
+            PermissionMode::Hurricane => "hurricane",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_lowercase().as_str() {
+            "breeze" => Some(PermissionMode::Breeze),
+            "gale" => Some(PermissionMode::Gale),
+            "hurricane" => Some(PermissionMode::Hurricane),
+            _ => None,
+        }
+    }
+
+    /// Apakah `write`/`edit` perlu konfirmasi.
+    pub fn asks_write(&self) -> bool {
+        matches!(self, PermissionMode::Breeze)
+    }
+
+    /// Apakah `bash` perlu konfirmasi.
+    pub fn asks_shell(&self) -> bool {
+        !matches!(self, PermissionMode::Hurricane)
+    }
+
+    /// Apakah tool berkas boleh menyentuh path di luar folder kerja.
+    pub fn free_paths(&self) -> bool {
+        matches!(self, PermissionMode::Hurricane)
+    }
+}
+
 /// Event yang dikirim ke TUI selama agent berjalan.
 pub enum UiEvent {
     /// Potongan teks asisten (streaming).
@@ -117,8 +162,8 @@ fn system_prompt() -> String {
 
 /// Eksekusi agent loop dengan streaming events via channel.
 ///
-/// `allow_shell` menentukan apakah tool `bash` boleh berjalan tanpa
-/// konfirmasi. Di TUI, izin ditanyakan lewat channel sehingga nilai ini
+/// `perms` menentukan kapan perlu konfirmasi dan apakah tool berkas boleh
+/// keluar dari direktori kerja. Di TUI, izin ditanyakan lewat channel sehingga nilai ini
 /// hanya dipakai saat tidak ada UI.
 pub async fn run_agent(
     prompt: &str,
@@ -128,7 +173,7 @@ pub async fn run_agent(
     messages: Vec<Message>,
     tool_registry: &ToolRegistry,
     tx: Option<mpsc::UnboundedSender<UiEvent>>,
-    allow_shell: bool,
+    perms: PermissionMode,
     mode: AgentMode,
     depth: usize,
 ) -> Result<(String, Vec<Message>, Usage)> {
@@ -266,7 +311,7 @@ jangan menjalankan perintah shell. Rancang langkah lalu jelaskan rencananya.",
                         Vec::new(),
                         tool_registry,
                         None,
-                        false,
+                        PermissionMode::Breeze,
                         AgentMode::Plan,
                         depth + 1,
                     ))
@@ -307,11 +352,14 @@ jangan menjalankan perintah shell. Rancang langkah lalu jelaskan rencananya.",
                     continue;
                 }
 
-                // Gerbang izin: shell selalu, tulis/edit hanya saat ada UI.
-                let needs_permission = tool_call.name == "bash"
-                    || ((tool_call.name == "write" || tool_call.name == "edit") && tx.is_some());
+                // Gerbang izin mengikuti preset: breeze/gale/hurricane.
+                let needs_ask = match tool_call.name.as_str() {
+                    "bash" => perms.asks_shell(),
+                    "write" | "edit" => perms.asks_write(),
+                    _ => false,
+                };
 
-                let denied: Option<String> = if needs_permission {
+                let denied: Option<String> = if needs_ask {
                     let command = if tool_call.name == "bash" {
                         tool_call
                             .arguments
@@ -331,25 +379,32 @@ jangan menjalankan perintah shell. Rancang langkah lalu jelaskan rencananya.",
                         )
                     };
 
-                    let approved = if let Some(ref tx) = tx {
-                        let (otx, orx) = tokio::sync::oneshot::channel();
-                        let _ = tx.send(UiEvent::Permission {
-                            command: command.clone(),
-                            reply: otx,
-                        });
-                        orx.await.unwrap_or(false)
-                    } else {
-                        allow_shell
-                    };
-
-                    if approved {
-                        None
-                    } else {
-                        Some(if tx.is_some() {
-                            "Ditolak pengguna.".to_string()
-                        } else {
-                            "Ditolak: tool bash butuh izin. Jalankan dengan --allow-shell untuk mengizinkan.".to_string()
-                        })
+                    match tx {
+                        Some(ref tx) => {
+                            let (otx, orx) = tokio::sync::oneshot::channel();
+                            let _ = tx.send(UiEvent::Permission {
+                                command: command.clone(),
+                                reply: otx,
+                            });
+                            if orx.await.unwrap_or(false) {
+                                None
+                            } else {
+                                Some("Ditolak pengguna.".to_string())
+                            }
+                        }
+                        // Tanpa UI tidak ada yang bisa dimintai izin. Shell
+                        // ditolak kecuali preset hurricane; tulis/edit boleh
+                        // karena pengguna menjalankan mode non-interaktif.
+                        None => {
+                            if tool_call.name == "bash" && perms != PermissionMode::Hurricane {
+                                Some(
+                                    "Ditolak: shell butuh izin. Jalankan dengan --permissions hurricane."
+                                        .to_string(),
+                                )
+                            } else {
+                                None
+                            }
+                        }
                     }
                 } else {
                     None
@@ -360,7 +415,11 @@ jangan menjalankan perintah shell. Rancang langkah lalu jelaskan rencananya.",
                         success: false,
                         output: msg,
                     }),
-                    None => tool_registry.execute(&tool_call.name, tool_call.arguments.clone()),
+                    None => tool_registry.execute(
+                        &tool_call.name,
+                        tool_call.arguments.clone(),
+                        perms.free_paths(),
+                    ),
                 };
                 let result_str = match result {
                     Ok(r) => r.output,
@@ -489,7 +548,7 @@ mod tests {
             Vec::new(),
             &tools,
             None,
-            false,
+            PermissionMode::Breeze,
             AgentMode::Build,
             0,
         )
@@ -659,7 +718,7 @@ mod tests {
             Vec::new(),
             &tools,
             None,
-            false,
+            PermissionMode::Breeze,
             AgentMode::Build,
             0,
         )
@@ -718,7 +777,7 @@ mod tests {
             Vec::new(),
             &tools,
             None,
-            false,
+            PermissionMode::Breeze,
             AgentMode::Plan,
             0,
         )
@@ -744,7 +803,7 @@ mod tests {
             Vec::new(),
             &tools,
             None,
-            false,
+            PermissionMode::Breeze,
             AgentMode::Build,
             0,
         )
@@ -771,7 +830,7 @@ mod tests {
             Vec::new(),
             &tools,
             None,
-            true,
+            PermissionMode::Hurricane,
             AgentMode::Build,
             0,
         )
@@ -822,7 +881,7 @@ mod tests {
             Vec::new(),
             &tools,
             None,
-            false,
+            PermissionMode::Breeze,
             AgentMode::Build,
             0,
         )
