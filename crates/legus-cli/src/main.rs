@@ -59,6 +59,9 @@ enum Commands {
     /// Batalkan perubahan berkas terakhir
     Undo,
 
+    /// Kembali ke pesan sebelum permintaan terakhir (berkas tidak diubah)
+    Rewind,
+
     /// Kelola sesi tersimpan
     Sessions {
         /// Hapus sesi dengan ID tertentu
@@ -106,6 +109,8 @@ async fn main() -> Result<()> {
 
             // Pastikan sesi sudah ada di database
             session_store.ensure_session(&sid)?;
+            // Titik balik dicatat sebelum pesan baru ditambahkan.
+            session_store.checkpoint(&sid)?;
 
             let existing = session_store.get_messages(sid.as_str())?;
             // Hanya putar ulang percakapan teks. Pesan tool dan pesan assistant
@@ -201,6 +206,18 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Commands::Tui => legus_tui::run(cli.provider.as_deref(), resume.as_deref()).await,
+        Commands::Rewind => {
+            let Some(id) = resume.clone() else {
+                println!("Sebutkan sesi: legus rewind --session <id>");
+                return Ok(());
+            };
+            session_store.ensure_session(&id)?;
+            match session_store.rewind(&id)? {
+                Some(n) => println!("Kembali ke titik balik: {n} pesan dihapus."),
+                None => println!("Tidak ada titik balik untuk sesi {id}."),
+            }
+            Ok(())
+        }
         Commands::Undo => {
             match legus_tools::undo_last() {
                 Ok(msg) => println!("{msg}"),

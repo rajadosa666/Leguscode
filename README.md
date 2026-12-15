@@ -119,6 +119,9 @@ legus run -p groq "Ringkas @README.md"
 # batalkan perubahan berkas terakhir
 legus undo
 
+# kembalikan percakapan ke sebelum permintaan terakhir (berkas tidak diubah)
+legus rewind --session s1
+
 # TUI interaktif — tanpa subcommand pun langsung terbuka
 legus
 legus -p groq --continue

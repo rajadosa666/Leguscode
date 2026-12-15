@@ -17,11 +17,12 @@ Sudah berjalan:
 - Token dan biaya, `AGENTS.md`, `@berkas`, markdown ringan, stempel waktu.
 - Subagent lewat tool `task`: konteks terpisah, mode baca, kedalaman 1.
 - Ringkasan konteks otomatis di 80% batas (bisa diatur), menjaga pasangan tool.
-- `legus undo` untuk satu perubahan berkas terakhir.
+- `legus undo` membatalkan perubahan berkas terakhir; `legus rewind` atau
+  `/rewind` mengembalikan pesan ke sebelum permintaan terakhir.
 - TUI: panel seragam, palette `ctrl+k`, penggulung, pilihan aksen.
 - CI Windows (build + 57 test) dan paket npm `@wahanggaaa/legus`.
 
-Belum ada: MCP, checkpoint percakapan, LSP, input gambar, proses latar.
+Belum ada: MCP, LSP, input gambar, proses latar.
 
 ## Prinsip
 
@@ -152,7 +153,7 @@ dan iterasi, serta tidak menampilkan `task` di dalam subagent.
 
 ---
 
-## 4. Checkpoint percakapan
+## 4. Checkpoint percakapan — SELESAI
 
 **Tujuan**: kembali ke keadaan sebelum sebuah permintaan, termasuk berkas.
 

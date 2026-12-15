@@ -52,6 +52,18 @@ impl SessionStore {
             [],
         )?;
 
+        // Tabel titik balik percakapan (hanya pesan, bukan berkas).
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS checkpoints (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                message_id INTEGER NOT NULL,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                FOREIGN KEY (session_id) REFERENCES sessions(id)
+            )",
+            [],
+        )?;
+
         // Index untuk pengambilan pesan cepat
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_messages_session_id ON messages(session_id)",
@@ -113,6 +125,50 @@ impl SessionStore {
             messages.push(row?);
         }
         Ok(messages)
+    }
+
+    /// Catat titik balik: posisi pesan terakhir sebelum permintaan berikutnya.
+    pub fn checkpoint(&mut self, session_id: &str) -> Result<()> {
+        let last: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(MAX(id), 0) FROM messages WHERE session_id = ?1",
+                params![session_id],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+        self.conn.execute(
+            "INSERT INTO checkpoints (session_id, message_id) VALUES (?1, ?2)",
+            params![session_id, last],
+        )?;
+        Ok(())
+    }
+
+    /// Kembali ke titik balik terakhir: hapus pesan sesudahnya.
+    ///
+    /// Mengembalikan jumlah pesan yang dihapus, atau None bila belum ada titik.
+    pub fn rewind(&mut self, session_id: &str) -> Result<Option<usize>> {
+        let row: Option<(i64, i64)> = self
+            .conn
+            .query_row(
+                "SELECT id, message_id FROM checkpoints WHERE session_id = ?1 ORDER BY id DESC LIMIT 1",
+                params![session_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .ok();
+        let Some((checkpoint_id, message_id)) = row else {
+            return Ok(None);
+        };
+
+        let removed = self.conn.execute(
+            "DELETE FROM messages WHERE session_id = ?1 AND id > ?2",
+            params![session_id, message_id],
+        )?;
+        self.conn.execute(
+            "DELETE FROM checkpoints WHERE id = ?1",
+            params![checkpoint_id],
+        )?;
+        Ok(Some(removed))
     }
 
     /// Cuplikan pesan user pertama, dipakai sebagai judul sesi.
@@ -190,6 +246,29 @@ mod tests {
         let mut store = SessionStore::open(&path).unwrap();
         store.ensure_session("sesi-1").unwrap();
         assert!(store.get_messages("sesi-1").unwrap().is_empty());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_checkpoint_and_rewind() {
+        let path = temp_db_path();
+        let mut store = SessionStore::open(&path).unwrap();
+        store.ensure_session("s").unwrap();
+        store.add_message("s", "user", "awal").unwrap();
+
+        store.checkpoint("s").unwrap();
+        store.add_message("s", "assistant", "jawaban").unwrap();
+        store.add_message("s", "user", "lanjut").unwrap();
+        assert_eq!(store.get_messages("s").unwrap().len(), 3);
+
+        let removed = store.rewind("s").unwrap();
+        assert_eq!(removed, Some(2));
+        let left = store.get_messages("s").unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].content, "awal");
+
+        // Titik sudah terpakai, rewind berikutnya tidak ada.
+        assert_eq!(store.rewind("s").unwrap(), None);
         let _ = std::fs::remove_file(&path);
     }
 

@@ -557,7 +557,7 @@ fn file_candidates() -> Vec<String> {
     out
 }
 
-const COMMANDS: [(&str, &str); 10] = [
+const COMMANDS: [(&str, &str); 11] = [
     ("/help", "daftar perintah dan tombol"),
     ("/settings", "atur provider, model, dan tampilan"),
     ("/status", "provider, tool, sesi, token"),
@@ -565,6 +565,7 @@ const COMMANDS: [(&str, &str); 10] = [
     ("/model", "ganti provider: /model <nama>"),
     ("/mode", "preset izin: breeze, gale, hurricane"),
     ("/undo", "batalkan perubahan berkas terakhir"),
+    ("/rewind", "kembali ke pesan sebelum permintaan terakhir"),
     ("/sessions", "daftar sesi tersimpan"),
     ("/new", "mulai sesi baru"),
     ("/quit", "keluar"),
@@ -2348,6 +2349,15 @@ fn run_command(app: &mut App, sessions: &mut SessionStore, registry: &Arc<Provid
                 app.push("info", "preset tidak dikenal. Pilih breeze, gale, atau hurricane.");
             }
         }
+        "/rewind" => match sessions.rewind(&app.session_id) {
+            Ok(Some(n)) => {
+                let id = app.session_id.clone();
+                open_session(app, &id, sessions);
+                app.push("info", &format!("kembali ke titik balik: {n} pesan dihapus"));
+            }
+            Ok(None) => app.push("info", "belum ada titik balik di sesi ini"),
+            Err(e) => app.push("info", &format!("{e}")),
+        },
         "/undo" => match legus_tools::undo_last() {
             Ok(m) => app.push("info", &m),
             Err(e) => app.push("info", &format!("{e}")),
@@ -2383,6 +2393,7 @@ fn send_prompt(
         .collect();
     let existing = history.len();
 
+    let _ = sessions.checkpoint(&app.session_id);
     app.reset_input();
     app.push("user", &prompt);
     let _ = sessions.add_message(&app.session_id, "user", &prompt);
