@@ -152,7 +152,7 @@ async fn main() -> Result<()> {
                     permissions
                         .as_deref()
                         .and_then(legus_runtime::PermissionMode::parse)
-                        .unwrap_or(legus_runtime::PermissionMode::Breeze)
+                        .unwrap_or(legus_runtime::PermissionMode::Gale)
                 },
                 if plan {
                     legus_runtime::AgentMode::Plan

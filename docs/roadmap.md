@@ -89,8 +89,8 @@ daftar berkas yang pernah dibaca/ditulis.
 
   | Preset | Approval | Batas folder |
   |---|---|---|
-  | `breeze` (bawaan) | tanya `write`/`edit`/`bash` | ya |
-  | `gale` | `write`/`edit` langsung, `bash` tanya | ya |
+  | `breeze` | tanya `write`/`edit`/`bash` | ya |
+  | `gale` (bawaan) | `write`/`edit` langsung, `bash` tanya | ya |
   | `hurricane` | semua langsung | tidak |
 
 - Status bar menampilkan preset aktif; `hurricane` berwarna merah.

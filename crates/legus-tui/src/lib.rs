@@ -388,6 +388,8 @@ struct App {
     started: Option<std::time::Instant>,
     /// Sesi milik permintaan yang sedang berjalan.
     run_session: Option<String>,
+    /// Prompt yang menunggu agen selesai.
+    queued: VecDeque<String>,
     /// Sidebar sesi di kiri.
     sidebar: bool,
     accent_idx: usize,
@@ -433,9 +435,10 @@ impl App {
             modals: Vec::new(),
             animations: true,
             mode: AgentMode::Build,
-            perms: PermissionMode::Breeze,
+            perms: PermissionMode::Gale,
             started: None,
             run_session: None,
+            queued: VecDeque::new(),
             sidebar: true,
             accent_idx: 0,
             sessions: Vec::new(),
@@ -2022,6 +2025,15 @@ async fn run_inner(
                 }
             }
         }
+
+        // Agen selesai: jalankan prompt berikutnya dari antrean.
+        if !app.running {
+            if let Some(next) = app.queued.pop_front() {
+                app.input = next;
+                app.cursor = app.input.len();
+                send_prompt(&mut app, &tx, &registry, &config, &tools, &mut sessions);
+            }
+        }
     }
 
     Ok(())
@@ -2091,7 +2103,13 @@ fn handle_key(
                     run_command(app, sessions, &*registry, config);
                 }
             } else if app.running {
-                // Jangan kirim saat agen berjalan.
+                // Simpan untuk dijalankan setelah agen selesai.
+                let text = app.input.trim().to_string();
+                if !text.is_empty() {
+                    app.queued.push_back(text);
+                    app.reset_input();
+                    app.push("info", "prompt masuk antrean");
+                }
             } else if app.input.trim_start().starts_with('/') {
                 run_command(app, sessions, &*registry, config);
             } else if !app.input.trim().is_empty() {
