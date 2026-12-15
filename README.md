@@ -169,3 +169,8 @@ daftar ini wajib dicoba setelah `legus.exe` tersedia:
 
 CI Windows (`.github/workflows/ci.yml`) menjalankan build dan test otomatis.
 Rilis npm dipicu oleh tag `v*` lewat `.github/workflows/npm-release.yml`.
+
+## Rencana
+
+Lihat [docs/roadmap.md](docs/roadmap.md) untuk rencana fitur yang belum ada,
+urutan pengerjaan, dan cara verifikasinya.
