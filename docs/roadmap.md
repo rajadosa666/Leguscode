@@ -33,6 +33,18 @@ LSP, input gambar, proses latar, antrean prompt.
 
 ---
 
+## Keputusan yang sudah disepakati
+
+| Hal | Keputusan |
+|---|---|
+| Ambang ringkasan konteks | Bisa diatur; bawaan **80%** dari batas konteks model |
+| Mode izin | Tiga mode: `ask`, `edit`, `all` (bukan ingat-per-tool) |
+| Subagent | Selalu baca saja |
+| Checkpoint | Hanya pesan; berkas tetap lewat `legus undo` |
+| MCP | Desain di bawah dipakai dulu, diperbaiki menyusul |
+| LSP | Bahasa pertama: Rust |
+| Urutan | Ringkasan konteks -> mode izin -> checkpoint -> MCP -> LSP |
+
 ## 1. Ringkasan konteks (compaction)
 
 **Tujuan**: percakapan panjang tidak kehilangan keputusan penting dan tidak
@@ -42,9 +54,10 @@ melebihi jendela konteks model.
 
 **Desain**
 - Hitung perkiraan token (karakter / 4) sebelum setiap permintaan.
-- Bila melewati `max_context` (konfigurasi, bawaan 60k), ringkas pesan tertua
-  menjadi satu pesan `system` berisi keputusan, berkas yang disentuh, dan
-  tugas yang belum selesai.
+- Bila pemakaian melewati **80%** dari batas konteks (`max_context` atau jendela
+  model), ringkas pesan tertua menjadi satu pesan `system` berisi keputusan,
+  berkas yang disentuh, dan tugas yang belum selesai.
+- Ambang dapat diatur lewat `legus.json` (`compact_at_percent`, bawaan 80).
 - Pemotongan selalu menjaga pasangan `assistant(tool_calls)` + `tool`.
 - Tampilkan penanda di status bar: `ringkas 1` saat terjadi.
 
@@ -64,25 +77,30 @@ daftar berkas yang pernah dibaca/ditulis.
 
 ---
 
-## 2. Izin yang diingat per sesi
+## 2. Tiga mode izin
 
-**Tujuan**: tidak menekan `y` berulang untuk aksi yang sama.
+**Tujuan**: satu pengaturan yang jelas, bukan izin yang menumpuk per tool.
 
 **Desain**
-- Tiga tingkat: `ask` (bawaan), `allow_session`, `deny`.
-- Panel izin mendapat pilihan ketiga: `a` = izinkan sepanjang sesi untuk tool
-  itu (`edit`, `write`, `bash` dicatat terpisah).
-- Disimpan di `App`, tidak ke disk (hilang saat keluar) — aman sebagai bawaan.
+- `ask` (bawaan): `write`, `edit`, dan `bash` selalu memunculkan panel y/n.
+- `edit`: `write`/`edit` langsung jalan; `bash` tetap bertanya.
+- `all`: semua jalan tanpa panel, termasuk `bash`. Status bar menampilkan
+  penanda merah `auto` selama mode ini aktif.
+- Mode disimpan di `App` (hilang saat keluar), diubah dari panel pengaturan
+  baris "Izin" dengan tombol kiri/kanan, atau `/permissions ask|edit|all`.
+- Panel izin tetap muncul pada mode `ask`/`edit`; tidak ada opsi "ingat".
 
 **Langkah**
-1. `App.allow: HashSet<String>`.
-2. Gate di runtime menerima `allow` untuk tool tersebut.
-3. Panel izin: `y` sekali, `a` sesi, `n` tolak.
-4. Tampilkan di status bar bila ada izin aktif.
+1. `enum PermissionMode` di runtime, diteruskan seperti `AgentMode`.
+2. Gate: putuskan perlu-tanya dari mode, bukan dari nama tool saja.
+3. Baris "Izin" di panel pengaturan + penanda di status bar.
+4. Perintah `/permissions`.
 
-**Uji**: unit test bahwa `allow` melewati permintaan tanpa menunggu.
+**Uji**: mock provider meminta `write` pada tiap mode; pastikan `ask`
+meminta izin, `edit` dan `all` tidak.
 
-**Risiko**: pengguna lupa memberi izin luas. Mitigasi: tampilkan penanda.
+**Risiko**: mode `all` membuat agen bisa menimpa berkas tanpa konfirmasi.
+Mitigasi: penanda merah di status bar dan tidak dipersist ke disk.
 
 **Ukuran**: kecil.
 
