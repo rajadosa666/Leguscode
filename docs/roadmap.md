@@ -15,12 +15,13 @@ Sudah berjalan:
 - Provider OpenAI-compatible dan Anthropic, daftar model dari `/models`,
   tambah/ubah/hapus provider dari panel pengaturan.
 - Token dan biaya, `AGENTS.md`, `@berkas`, markdown ringan, stempel waktu.
+- Subagent lewat tool `task`: konteks terpisah, mode baca, kedalaman 1.
 - `legus undo` untuk satu perubahan berkas terakhir.
 - TUI: panel seragam, palette `ctrl+k`, penggulung, pilihan aksen.
 - CI Windows (build + 57 test) dan paket npm `@wahanggaaa/legus`.
 
-Belum ada: ringkasan konteks, izin yang diingat, MCP, subagent, checkpoint
-percakapan, LSP, input gambar, proses latar, antrean prompt.
+Belum ada: ringkasan konteks, izin yang diingat, MCP, checkpoint percakapan,
+LSP, input gambar, proses latar, antrean prompt.
 
 ## Prinsip
 
@@ -87,7 +88,7 @@ daftar berkas yang pernah dibaca/ditulis.
 
 ---
 
-## 3. Subagent
+## 3. Subagent — SELESAI
 
 **Tujuan**: pekerjaan riset atau penyuntingan besar dijalankan di konteks
 terpisah, lalu diringkas ke agent utama.

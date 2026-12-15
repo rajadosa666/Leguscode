@@ -130,6 +130,7 @@ pub async fn run_agent(
     tx: Option<mpsc::UnboundedSender<UiEvent>>,
     allow_shell: bool,
     mode: AgentMode,
+    depth: usize,
 ) -> Result<(String, Vec<Message>, Usage)> {
     let provider = provider_name
         .and_then(|n| registry.get(n))
@@ -152,7 +153,8 @@ jangan menjalankan perintah shell. Rancang langkah lalu jelaskan rencananya.",
     let tools: Vec<Tool> = tool_registry
         .list()
         .into_iter()
-        .filter(|td| mode.allows(&td.name))
+        // Subagent tidak boleh memanggil subagent lain.
+        .filter(|td| mode.allows(&td.name) && !(depth > 0 && td.name == "task"))
         .map(|td| Tool {
             r#type: "function".to_string(),
             function: ToolFunction {
@@ -233,6 +235,60 @@ jangan menjalankan perintah shell. Rancang langkah lalu jelaskan rencananya.",
             all_messages.push(assistant_msg);
 
             for tool_call in tool_calls {
+                // Subagent dijalankan langsung oleh runtime, bukan registry.
+                if tool_call.name == "task" {
+                    let description = tool_call
+                        .arguments
+                        .get("description")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("tugas");
+                    let sub_prompt = tool_call
+                        .arguments
+                        .get("prompt")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+
+                    if depth > 0 {
+                        let msg = "Subagent tidak boleh memanggil task lagi.";
+                        all_messages.push(Message::tool(&tool_call.id, msg));
+                        continue;
+                    }
+
+                    if let Some(ref tx) = tx {
+                        let _ = tx.send(UiEvent::Status(format!("subagent: {description}")));
+                    }
+
+                    let nested = Box::pin(run_agent(
+                        sub_prompt,
+                        Some(provider.name()),
+                        registry,
+                        config,
+                        Vec::new(),
+                        tool_registry,
+                        None,
+                        false,
+                        AgentMode::Plan,
+                        depth + 1,
+                    ))
+                    .await;
+
+                    let result_str = match nested {
+                        Ok((text, _, _)) => text,
+                        Err(e) => format!("Subagent gagal: {e}"),
+                    };
+                    all_messages.push(Message::tool(&tool_call.id, &result_str));
+                    if let Some(ref tx) = tx {
+                        let _ = tx.send(UiEvent::AssistantText(format!(
+                            "\n[Subagent: {description}]\n{}\n",
+                            ringkas(&result_str, 400)
+                        )));
+                        let _ = tx.send(UiEvent::Status("thinking…".to_string()));
+                    } else {
+                        eprintln!("[Subagent: {description}]\n{}", ringkas(&result_str, 400));
+                    }
+                    continue;
+                }
+
                 // Mode plan menolak tool yang mengubah berkas.
                 if !mode.allows(&tool_call.name) {
                     let msg = format!(
@@ -342,6 +398,15 @@ jangan menjalankan perintah shell. Rancang langkah lalu jelaskan rencananya.",
     ))
 }
 
+/// Potong teks panjang untuk ditampilkan di transkrip.
+fn ringkas(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let cut: String = text.chars().take(max).collect();
+    format!("{cut}…")
+}
+
 /// Inisialisasi ToolRegistry dengan default tools.
 pub fn default_tool_registry() -> ToolRegistry {
     legus_tools::default_tools()
@@ -426,6 +491,7 @@ mod tests {
             None,
             false,
             AgentMode::Build,
+            0,
         )
         .await
         .unwrap();
@@ -526,6 +592,84 @@ mod tests {
         }
     }
 
+    /// Subagent: permintaan pertama meminta tool `task`, panggilan berikutnya
+    /// mengembalikan teks hasil.
+    struct TaskProvider;
+
+    #[async_trait]
+    impl Provider for TaskProvider {
+        fn name(&self) -> &str {
+            "taskmock"
+        }
+        async fn chat_complete(
+            &self,
+            messages: &[Message],
+            tools: &[Tool],
+            _d: Option<DeltaFn<'_>>,
+        ) -> Result<Completion> {
+            let subagent = messages.iter().any(|m| m.role == "user" && m.content == "riset");
+            if subagent {
+                // Subagent tidak boleh ditawari tool task.
+                assert!(
+                    !tools.iter().any(|t| t.function.name == "task"),
+                    "tool task tidak boleh ada di subagent"
+                );
+                return Ok(Completion {
+                    text: Some("hasil riset".to_string()),
+                    tool_calls: None,
+                    usage: None,
+                });
+            }
+            if let Some(m) = messages.iter().find(|m| m.role == "tool") {
+                return Ok(Completion {
+                    text: Some(m.content.clone()),
+                    tool_calls: None,
+                    usage: None,
+                });
+            }
+            Ok(Completion {
+                text: None,
+                tool_calls: Some(vec![ToolCall {
+                    id: "t1".to_string(),
+                    name: "task".to_string(),
+                    arguments: serde_json::json!({
+                        "description": "riset",
+                        "prompt": "riset"
+                    }),
+                }]),
+                usage: None,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_subagent_returns_result_to_parent() {
+        let registry = ProviderRegistry::from_providers(vec![Box::new(TaskProvider)]);
+        let config = AppConfig {
+            providers: std::collections::HashMap::new(),
+            default_provider: None,
+            max_iterations: None,
+        };
+        let tools = default_tool_registry();
+        let (text, all, _) = run_agent(
+            "kerjakan",
+            Some("taskmock"),
+            &registry,
+            &config,
+            Vec::new(),
+            &tools,
+            None,
+            false,
+            AgentMode::Build,
+            0,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(text, "hasil riset");
+        assert!(all.iter().any(|m| m.role == "tool" && m.content.contains("hasil riset")));
+    }
+
     #[tokio::test]
     async fn test_plan_mode_rejects_write() {
         struct WriteProvider;
@@ -576,6 +720,7 @@ mod tests {
             None,
             false,
             AgentMode::Plan,
+            0,
         )
         .await
         .unwrap();
@@ -601,6 +746,7 @@ mod tests {
             None,
             false,
             AgentMode::Build,
+            0,
         )
         .await
         .unwrap();
@@ -627,6 +773,7 @@ mod tests {
             None,
             true,
             AgentMode::Build,
+            0,
         )
         .await
         .unwrap();
@@ -677,6 +824,7 @@ mod tests {
             None,
             false,
             AgentMode::Build,
+            0,
         )
             .await
             .unwrap_err();

@@ -148,6 +148,7 @@ async fn main() -> Result<()> {
                 } else {
                     legus_runtime::AgentMode::Build
                 },
+                0,
             )
             .await;
 

@@ -668,6 +668,22 @@ pub fn default_tools() -> ToolRegistry {
 
     registry.register(
         ToolDef {
+            name: "task".to_string(),
+            description: "Jalankan subagent dengan konteks terpisah untuk riset atau tugas baca. Hasil akhirnya dikembalikan.".to_string(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "description": { "type": "string", "description": "Ringkasan singkat tugas" },
+                    "prompt": { "type": "string", "description": "Instruksi lengkap untuk subagent" }
+                },
+                "required": ["description", "prompt"]
+            }),
+        },
+        Box::new(|_| Err(anyhow::anyhow!("tool task dijalankan oleh agent runtime"))),
+    );
+
+    registry.register(
+        ToolDef {
             name: "git".to_string(),
             description: "Jalankan perintah git yang aman (status, diff, log, show, add, commit, branch, rev-parse)".to_string(),
             parameters: serde_json::json!({

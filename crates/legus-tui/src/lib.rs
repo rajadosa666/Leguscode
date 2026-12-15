@@ -2357,6 +2357,7 @@ fn send_prompt(
             Some(tx2.clone()),
             false,
             mode,
+            0,
         )
         .await
         {
