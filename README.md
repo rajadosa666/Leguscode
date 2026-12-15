@@ -81,13 +81,17 @@ Buat `legus.json` di direktori kerja:
   "default_provider": "groq",
   "max_iterations": 10,
   "max_context_tokens": 100000,
-  "compact_at_percent": 80
+  "compact_at_percent": 80,
+  "lsp": {
+    "rust": { "command": "rust-analyzer" }
+  }
 }
 ```
 
 Field `type` wajib: `OpenAICompatible` atau `Anthropic`.
-`timeout_secs`, `max_iterations`, `max_context_tokens`, dan `compact_at_percent`
-opsional. Riwayat diringkas otomatis saat pemakaian melewati
+`timeout_secs`, `max_iterations`, `max_context_tokens`, `compact_at_percent`,
+dan `lsp` opsional. Isi `lsp` hanya bila server bahasanya terpasang; tanpa itu
+tool LSP menjawab bahwa server belum diatur. Riwayat diringkas otomatis saat pemakaian melewati
 `compact_at_percent` (bawaan 80) dari `max_context_tokens` (bawaan 100000).
 
 `legus.json` berisi API key, jadi sudah masuk `.gitignore`.

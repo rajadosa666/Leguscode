@@ -17,12 +17,14 @@ Sudah berjalan:
 - Token dan biaya, `AGENTS.md`, `@berkas`, markdown ringan, stempel waktu.
 - Subagent lewat tool `task`: konteks terpisah, mode baca, kedalaman 1.
 - Ringkasan konteks otomatis di 80% batas (bisa diatur), menjaga pasangan tool.
+- Tool LSP `definition`, `references`, `diagnostics` lewat server dari
+  `legus.json`; diagnostik ditempel setelah edit bila server sudah jalan.
 - `legus undo` membatalkan perubahan berkas terakhir; `legus rewind` atau
   `/rewind` mengembalikan pesan ke sebelum permintaan terakhir.
 - TUI: panel seragam, palette `ctrl+k`, penggulung, pilihan aksen.
 - CI Windows (build + 57 test) dan paket npm `@wahanggaaa/legus`.
 
-Belum ada: MCP, LSP, input gambar, proses latar.
+Belum ada: MCP, input gambar, proses latar.
 
 ## Prinsip
 
@@ -210,7 +212,7 @@ didaftarkan pengguna, dan konfirmasi saat pertama dipakai.
 
 ---
 
-## 6. LSP
+## 6. LSP — SELESAI (klien minimal)
 
 **Tujuan**: lompat ke definisi dan melihat diagnostik tanpa membaca berkas
 satu per satu.

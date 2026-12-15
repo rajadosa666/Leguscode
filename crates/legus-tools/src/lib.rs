@@ -740,6 +740,56 @@ pub fn default_tools() -> ToolRegistry {
         Box::new(glob_tool),
     );
 
+    for (name, description) in [
+        (
+            "definition",
+            "Lompat ke definisi simbol pada posisi tertentu (butuh server LSP di legus.json)",
+        ),
+        (
+            "references",
+            "Cari semua referensi simbol pada posisi tertentu (butuh server LSP)",
+        ),
+        (
+            "diagnostics",
+            "Ambil diagnostik/error berkas dari server LSP",
+        ),
+    ] {
+        registry.register(
+            ToolDef {
+                name: name.to_string(),
+                description: description.to_string(),
+                parameters: if name == "diagnostics" {
+                    serde_json::json!({
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string", "description": "Berkas yang diperiksa" }
+                        },
+                        "required": ["path"]
+                    })
+                } else {
+                    serde_json::json!({
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string", "description": "Berkas sumber" },
+                            "line": { "type": "integer", "description": "Nomor baris 1-based" },
+                            "column": { "type": "integer", "description": "Kolom 1-based" },
+                            "include_declaration": {
+                                "type": "boolean",
+                                "description": "Hanya references: sertakan deklarasi"
+                            }
+                        },
+                        "required": ["path", "line", "column"]
+                    })
+                },
+            },
+            Box::new(|_, _| {
+                Err(anyhow::anyhow!(
+                    "tool LSP dijalankan oleh agent runtime"
+                ))
+            }),
+        );
+    }
+
     registry
 }
 

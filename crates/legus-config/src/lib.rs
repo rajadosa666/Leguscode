@@ -37,6 +37,25 @@ impl ProviderConfig {
     }
 }
 
+/// Konfigurasi satu server LSP berdasarkan nama bahasa.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LspServerConfig {
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+}
+
+/// Bahasa dari ekstensi berkas, dipakai untuk memilih server LSP.
+pub fn language_for_path(path: &str) -> Option<&'static str> {
+    let ext = path.rsplit('.').next()?.to_lowercase();
+    match ext.as_str() {
+        "rs" => Some("rust"),
+        "ts" | "tsx" | "js" | "jsx" => Some("typescript"),
+        "py" => Some("python"),
+        _ => None,
+    }
+}
+
 /// Konfigurasi keseluruhan Legus, dibaca dari berkas JSON dan/atau environment variable.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
@@ -51,6 +70,9 @@ pub struct AppConfig {
     /// Persen batas konteks saat riwayat diringkas. Default 80.
     #[serde(default)]
     pub compact_at_percent: Option<u8>,
+    /// Server LSP per bahasa: `{ "rust": { "command": "rust-analyzer" } }`.
+    #[serde(default)]
+    pub lsp: HashMap<String, LspServerConfig>,
 }
 
 
@@ -62,6 +84,7 @@ impl Default for AppConfig {
             max_iterations: None,
             max_context_tokens: None,
             compact_at_percent: None,
+            lsp: HashMap::new(),
         }
     }
 }
@@ -173,6 +196,7 @@ mod tests {
             max_iterations: Some(7),
             max_context_tokens: None,
             compact_at_percent: None,
+            lsp: HashMap::new(),
         };
         cfg.save_to(&path).unwrap();
 
@@ -201,9 +225,17 @@ mod tests {
             max_iterations: None,
             max_context_tokens: Some(10_000),
             compact_at_percent: Some(99),
+            lsp: HashMap::new(),
         };
         // 99% dijepit ke 95%.
         assert_eq!(cfg.compact_at_tokens(), 9_500);
+    }
+
+    #[test]
+    fn test_language_from_extension() {
+        assert_eq!(language_for_path("src/main.rs"), Some("rust"));
+        assert_eq!(language_for_path("web/app.tsx"), Some("typescript"));
+        assert_eq!(language_for_path("notes.txt"), None);
     }
 
     #[test]
@@ -248,6 +280,7 @@ mod tests {
             max_iterations: None,
             max_context_tokens: None,
             compact_at_percent: None,
+            lsp: HashMap::new(),
         };
 
         assert_eq!(config.default_provider_name(), Some("ollama"));
@@ -259,6 +292,7 @@ mod tests {
             max_iterations: None,
             max_context_tokens: None,
             compact_at_percent: None,
+            lsp: HashMap::new(),
         };
         let first = config_no_default.default_provider_name();
         assert!(first.is_some());
@@ -286,6 +320,7 @@ mod tests {
             max_iterations: None,
             max_context_tokens: None,
             compact_at_percent: None,
+            lsp: HashMap::new(),
         };
         assert!(config.provider("test").is_some());
         assert!(config.provider("nonexistent").is_none());

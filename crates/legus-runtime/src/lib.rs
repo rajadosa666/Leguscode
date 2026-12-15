@@ -1,5 +1,9 @@
+pub mod lsp;
+
 use anyhow::{Context, Result};
 use legus_config::AppConfig;
+use serde_json::Value;
+use std::path::Path;
 use legus_provider::{DeltaFn, Message, Provider, ProviderRegistry, Tool, ToolFunction, Usage};
 use legus_tools::ToolRegistry;
 use tokio::sync::mpsc;
@@ -40,7 +44,10 @@ impl AgentMode {
     pub fn allows(&self, tool: &str) -> bool {
         match self {
             AgentMode::Build => true,
-            AgentMode::Plan => matches!(tool, "read" | "ls" | "grep" | "glob" | "git"),
+            AgentMode::Plan => matches!(
+                tool,
+                "read" | "ls" | "grep" | "glob" | "git" | "definition" | "references" | "diagnostics"
+            ),
         }
     }
 }
@@ -160,6 +167,65 @@ fn system_prompt() -> String {
     prompt
 }
 
+/// Jalankan tool LSP (`definition`, `references`, `diagnostics`) dengan
+/// server per bahasa yang dijalankan malas dan disimpan di `clients`.
+#[allow(clippy::too_many_arguments)]
+async fn run_lsp_tool(
+    name: &str,
+    args: &Value,
+    clients: &mut std::collections::HashMap<String, lsp::LspClient>,
+    config: &AppConfig,
+    free_paths: bool,
+) -> Result<String> {
+    let path = args
+        .get("path")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow::anyhow!("'path' diperlukan untuk tool {name}"))?;
+
+    if !free_paths && (path.starts_with('/') || path.contains("..") || Path::new(path).is_absolute()) {
+        anyhow::bail!("Path di luar folder kerja tidak diizinkan di preset ini.");
+    }
+
+    let lang = legus_config::language_for_path(path)
+        .ok_or_else(|| anyhow::anyhow!("bahasa berkas '{path}' tidak dikenal untuk LSP"))?;
+    let server = config
+        .lsp
+        .get(lang)
+        .ok_or_else(|| anyhow::anyhow!("server LSP untuk bahasa {lang} belum diatur di legus.json (lsp.{lang})"))?;
+
+    if !clients.contains_key(lang) {
+        let root = std::env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf());
+        let client = lsp::LspClient::start(server, &root).await?;
+        clients.insert(lang.to_string(), client);
+    }
+    let client = clients.get_mut(lang).unwrap();
+    client.open_document(Path::new(path), lang).await?;
+
+    match name {
+        "definition" => {
+            let line = args.get("line").and_then(|v| v.as_u64()).unwrap_or(1).saturating_sub(1) as u32;
+            let ch = args.get("column").and_then(|v| v.as_u64()).unwrap_or(1).saturating_sub(1) as u32;
+            let locs = client.definition(Path::new(path), line, ch).await?;
+            Ok(if locs.is_empty() { "definisi tidak ditemukan".to_string() } else { locs.join("\n") })
+        }
+        "references" => {
+            let line = args.get("line").and_then(|v| v.as_u64()).unwrap_or(1).saturating_sub(1) as u32;
+            let ch = args.get("column").and_then(|v| v.as_u64()).unwrap_or(1).saturating_sub(1) as u32;
+            let decl = args.get("include_declaration").and_then(|v| v.as_bool()).unwrap_or(false);
+            let locs = client.references(Path::new(path), line, ch, decl).await?;
+            Ok(if locs.is_empty() { "tidak ada referensi".to_string() } else { locs.join("\n") })
+        }
+        _ => {
+            let diags = client.diagnostics(Path::new(path)).await;
+            Ok(if diags.is_empty() {
+                "tidak ada diagnostik".to_string()
+            } else {
+                diags.join("\n")
+            })
+        }
+    }
+}
+
 /// Eksekusi agent loop dengan streaming events via channel.
 ///
 /// `perms` menentukan kapan perlu konfirmasi dan apakah tool berkas boleh
@@ -218,6 +284,8 @@ jangan menjalankan perintah shell. Rancang langkah lalu jelaskan rencananya.",
     };
 
     let max_iterations = config.max_iterations();
+    let mut lsp_clients: std::collections::HashMap<String, lsp::LspClient> =
+        std::collections::HashMap::new();
     let provider_label = provider.name().to_string();
     let mut total_usage = Usage::default();
 
@@ -381,6 +449,33 @@ jangan menjalankan perintah shell. Rancang langkah lalu jelaskan rencananya.",
                     continue;
                 }
 
+                // Tool LSP dijalankan oleh runtime karena butuh proses server.
+                if matches!(tool_call.name.as_str(), "definition" | "references" | "diagnostics") {
+                    let out = match run_lsp_tool(
+                        &tool_call.name,
+                        &tool_call.arguments,
+                        &mut lsp_clients,
+                        config,
+                        perms.free_paths(),
+                    )
+                    .await
+                    {
+                        Ok(text) => text,
+                        Err(e) => format!("LSP: {e}"),
+                    };
+                    all_messages.push(Message::tool(&tool_call.id, &out));
+                    if let Some(ref tx) = tx {
+                        let _ = tx.send(UiEvent::AssistantText(format!(
+                            "\n[Tool: {}]\n{}\n",
+                            tool_call.name,
+                            ringkas(&out, 400)
+                        )));
+                    } else {
+                        eprintln!("[Tool: {}]\n{}\n", tool_call.name, ringkas(&out, 400));
+                    }
+                    continue;
+                }
+
                 // Gerbang izin mengikuti preset: breeze/gale/hurricane.
                 let needs_ask = match tool_call.name.as_str() {
                     "bash" => perms.asks_shell(),
@@ -450,6 +545,34 @@ jangan menjalankan perintah shell. Rancang langkah lalu jelaskan rencananya.",
                         perms.free_paths(),
                     ),
                 };
+
+                // Setelah edit/write berhasil, tempelkan diagnostik bila server
+                // LSP untuk bahasa berkas itu sudah berjalan di sesi ini.
+                let result = match result {
+                    Ok(mut r)
+                        if r.success && matches!(tool_call.name.as_str(), "edit" | "write") =>
+                    {
+                        if let Some(path) =
+                            tool_call.arguments.get("path").and_then(|v| v.as_str())
+                        {
+                            if let Some(lang) = legus_config::language_for_path(path) {
+                                if let Some(client) = lsp_clients.get_mut(lang) {
+                                    let p = Path::new(path);
+                                    if client.open_document(p, lang).await.is_ok() {
+                                        let diags = client.diagnostics(p).await;
+                                        if !diags.is_empty() {
+                                            r.output.push_str("\nDiagnostik:\n");
+                                            r.output.push_str(&diags.join("\n"));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Ok(r)
+                    }
+                    other => other,
+                };
+
                 let result_str = match result {
                     Ok(r) => r.output,
                     Err(e) => format!("Error: {e}"),
@@ -644,6 +767,7 @@ mod tests {
             max_iterations: None,
             max_context_tokens: None,
             compact_at_percent: None,
+            lsp: std::collections::HashMap::new(),
         };
         let tools = default_tool_registry();
 
@@ -891,6 +1015,7 @@ mod tests {
             max_iterations: None,
             max_context_tokens: Some(4_000),
             compact_at_percent: Some(10),
+            lsp: std::collections::HashMap::new(),
         };
         let tools = default_tool_registry();
         let long = "kata ".repeat(120); // ~600 karakter
@@ -931,6 +1056,7 @@ mod tests {
             max_iterations: None,
             max_context_tokens: None,
             compact_at_percent: None,
+            lsp: std::collections::HashMap::new(),
         };
         let tools = default_tool_registry();
         let (text, all, _) = run_agent(
@@ -992,6 +1118,7 @@ mod tests {
             max_iterations: None,
             max_context_tokens: None,
             compact_at_percent: None,
+            lsp: std::collections::HashMap::new(),
         };
         let tools = default_tool_registry();
         let (text, _, _) = run_agent(
@@ -1020,6 +1147,7 @@ mod tests {
             max_iterations: None,
             max_context_tokens: None,
             compact_at_percent: None,
+            lsp: std::collections::HashMap::new(),
         };
         let tools = default_tool_registry();
         let (text, _, _usage) = run_agent(
@@ -1049,6 +1177,7 @@ mod tests {
             max_iterations: None,
             max_context_tokens: None,
             compact_at_percent: None,
+            lsp: std::collections::HashMap::new(),
         };
         let tools = default_tool_registry();
         let (text, _, _usage) = run_agent(
@@ -1101,6 +1230,7 @@ mod tests {
             max_iterations: Some(3),
             max_context_tokens: None,
             compact_at_percent: None,
+            lsp: std::collections::HashMap::new(),
         };
         let tools = default_tool_registry();
 
