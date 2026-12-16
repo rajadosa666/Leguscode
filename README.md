@@ -204,5 +204,7 @@ Rilis npm dipicu oleh tag `v*` lewat `.github/workflows/npm-release.yml`.
 
 ## Rencana
 
-Lihat [docs/roadmap.md](docs/roadmap.md) untuk rencana fitur yang belum ada,
-urutan pengerjaan, dan cara verifikasinya.
+Belum dikerjakan:
+
+- Input gambar: lampiran base64 ke pesan provider yang mendukung.
+- Manifest Scoop/winget di repo terpisah.
