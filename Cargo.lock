@@ -740,6 +740,7 @@ dependencies = [
  "legus-config",
  "legus-provider",
  "legus-tools",
+ "reqwest",
  "serde",
  "serde_json",
  "tokio",
