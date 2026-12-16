@@ -9,13 +9,8 @@
   "files": [
     "bin/legus.js",
     "legus.exe",
+    "legus",
     "README.md"
-  ],
-  "os": [
-    "win32"
-  ],
-  "cpu": [
-    "x64"
   ],
   "engines": {
     "node": ">=18"

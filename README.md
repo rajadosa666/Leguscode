@@ -149,6 +149,15 @@ cargo build --release --target x86_64-pc-windows-msvc
 .\target\x86_64-pc-windows-msvc\release\legus.exe --help
 ```
 
+Linux statis (jalan di distro apa pun):
+
+```sh
+sudo apt-get install -y musl-tools
+CC_x86_64_unknown_linux_musl=musl-gcc \
+  cargo build --release --target x86_64-unknown-linux-musl
+./target/x86_64-unknown-linux-musl/release/legus --help
+```
+
 ## Uji manual di Windows
 
 Belum ada build MSVC yang dijalankan dari lingkungan pengembangan utama, jadi

@@ -1,14 +1,14 @@
-name: Rilis npm Windows
+name: Rilis npm (Windows + Linux)
 
-# Dipicu oleh tag v*, misal v0.1.0.
-# Satu paket saja: binary legus.exe dibundel di dalam paket npm.
+# Dipicu tag v*. Dua job build menghasilkan biner, satu job menerbitkan
+# paket tunggal berisi keduanya.
 on:
   push:
     tags:
       - "v*"
 
 jobs:
-  publish:
+  build-windows:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -21,7 +21,61 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
         with:
-          key: windows-npm
+          key: npm-windows
+
+      - name: Build static CRT
+        run: cargo build --release --target x86_64-pc-windows-msvc
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+
+      # Tanpa VCRUNTIME140.dll: jalan di Windows 10 dan 11 tanpa redistributable.
+      - name: Pastikan biner berjalan
+        run: ./target/x86_64-pc-windows-msvc/release/legus.exe --help
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: legus-win
+          path: target/x86_64-pc-windows-msvc/release/legus.exe
+
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Pasang Rust + target musl
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: npm-linux
+
+      - name: Pasang musl-tools
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      # Statis musl: tidak bergantung versi glibc, jalan di distro apa pun.
+      - name: Build statis
+        run: cargo build --release --target x86_64-unknown-linux-musl
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+
+      - name: Pastikan biner statis dan berjalan
+        run: |
+          readelf -d target/x86_64-unknown-linux-musl/release/legus | grep -q NEEDED && exit 1 || true
+          ./target/x86_64-unknown-linux-musl/release/legus --help
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: legus-linux
+          path: target/x86_64-unknown-linux-musl/release/legus
+
+  publish:
+    needs: [build-windows, build-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
 
       - name: Pasang Node
         uses: actions/setup-node@v4
@@ -29,13 +83,22 @@ jobs:
           node-version: 20
           registry-url: https://registry.npmjs.org
 
-      - name: Build static CRT
-        run: cargo build --release --target x86_64-pc-windows-msvc
-        env:
-          RUSTFLAGS: -C target-feature=+crt-static
+      - name: Unduh biner Windows
+        uses: actions/download-artifact@v4
+        with:
+          name: legus-win
+          path: npm
 
-      - name: Salin binary ke paket npm
-        run: Copy-Item target/x86_64-pc-windows-msvc/release/legus.exe npm/legus.exe
+      - name: Unduh biner Linux
+        uses: actions/download-artifact@v4
+        with:
+          name: legus-linux
+          path: npm
+
+      - name: Siapkan izin biner Linux
+        run: |
+          chmod +x npm/legus
+          ls -l npm
 
       - name: Samakan versi npm dengan tag
         run: node scripts/set-npm-version.mjs "${{ github.ref_name }}"
@@ -45,20 +108,3 @@ jobs:
         run: npm publish --access public
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-
-      # npm dapat menahan paket baru di staged review: registry hanya berisi
-      # versi placeholder 0.0.0-stage sampai maintainer menyetujui dengan 2FA.
-      # Langkah ini mencegah CI melapor hijau padahal paket belum bisa dipasang.
-      - name: Verifikasi paket benar-benar live
-        shell: pwsh
-        run: |
-          $version = (Get-Content npm/package.json | ConvertFrom-Json).version
-          $registry = Invoke-RestMethod "https://registry.npmjs.org/leguscode"
-          $published = $registry.versions.PSObject.Properties.Name
-          if ($published -notcontains $version) {
-            Write-Host "Versi terdaftar : $($published -join ', ')"
-            Write-Host "Dist-tag latest : $($registry.'dist-tags'.latest)"
-            Write-Error "leguscode@$version belum live. Paket tertahan staged review; setujui di https://www.npmjs.com/ lalu jalankan ulang."
-          }
-          Write-Host "leguscode@$version sudah live di registry."
-

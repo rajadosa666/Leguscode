@@ -1,38 +1,24 @@
 #!/usr/bin/env node
 "use strict";
 
-// Shim tipis: temukan binary legus lalu jalankan dengan stdio penuh agar TUI,
-// warna, dan Ctrl+C bekerja seperti memanggil binary langsung.
-//
-// Binary Windows dibundel langsung di paket ini (legus.exe). Bentuk paket per
-// platform terpisah ditunda sampai npm menerima nama tambahan.
+// Shim tipis: pilih biner sesuai platform lalu jalankan dengan stdio penuh
+// agar TUI, warna, dan Ctrl+C bekerja seperti memanggil binary langsung.
 
 const { spawnSync } = require("node:child_process");
+const fs = require("node:fs");
 const path = require("node:path");
 
+// Windows memakai legus.exe (static CRT); Linux memakai legus (static musl).
 const exe = process.platform === "win32" ? "legus.exe" : "legus";
 
 function findBinary() {
   const candidates = [
     process.env.LEGUS_BINARY,
     path.join(__dirname, "..", exe),
-    // Bentuk lama: paket platform terpisah.
-    (() => {
-      try {
-        return require.resolve(`leguscode-${process.platform}-${process.arch}/${exe}`);
-      } catch {
-        return null;
-      }
-    })(),
   ].filter(Boolean);
 
   for (const candidate of candidates) {
-    try {
-      require("node:fs").accessSync(candidate);
-      return candidate;
-    } catch {
-      // lanjut ke kandidat berikutnya
-    }
+    if (fs.existsSync(candidate)) return candidate;
   }
   return null;
 }
@@ -40,7 +26,7 @@ function findBinary() {
 const bin = findBinary();
 if (!bin) {
   console.error(`legus: binary untuk ${process.platform}/${process.arch} tidak ditemukan.`);
-  console.error("Paket ini hanya berisi binary Windows x64.");
+  console.error("Paket ini berisi biner Windows x64 dan Linux x64.");
   console.error("Platform lain: pasang dari sumber dengan `cargo install --git`.");
   process.exit(1);
 }
