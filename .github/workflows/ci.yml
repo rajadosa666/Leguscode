@@ -68,10 +68,12 @@ jobs:
       - name: Pastikan binary statis
         run: |
           file target/x86_64-unknown-linux-musl/release/legus
-          if ldd target/x86_64-unknown-linux-musl/release/legus >/dev/null 2>&1; then
-            echo "GAGAL: binary masih dinamis"
-            ldd target/x86_64-unknown-linux-musl/release/legus
+          # `ldd` mengembalikan sukses untuk static-pie, jadi periksa entri
+          # NEEDED di dynamic section.
+          if readelf -d target/x86_64-unknown-linux-musl/release/legus 2>/dev/null | grep -q NEEDED; then
+            echo "GAGAL: binary masih punya dependensi dinamis"
+            readelf -d target/x86_64-unknown-linux-musl/release/legus | grep NEEDED
             exit 1
           fi
-          echo "statis: tanpa dependensi dinamis"
+          echo "statis: tidak ada entri NEEDED"
           ./target/x86_64-unknown-linux-musl/release/legus --help
