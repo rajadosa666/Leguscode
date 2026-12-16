@@ -228,6 +228,11 @@ struct SessionList {
     sel: usize,
 }
 
+/// Daftar server MCP dari konfigurasi.
+struct McpState {
+    items: Vec<(String, String)>, // nama, transport
+}
+
 /// Pemilih model untuk satu provider.
 struct ModelPicker {
     provider: String,
@@ -352,6 +357,7 @@ enum Modal {
     ProviderForm(Box<ProviderForm>),
     ModelPicker(Box<ModelPicker>),
     Sessions(SessionList),
+    Mcp(McpState),
     Palette(PaletteState),
     Confirm(Confirm),
 }
@@ -557,10 +563,11 @@ fn file_candidates() -> Vec<String> {
     out
 }
 
-const COMMANDS: [(&str, &str); 11] = [
+const COMMANDS: [(&str, &str); 12] = [
     ("/help", "daftar perintah dan tombol"),
     ("/settings", "atur provider, model, dan tampilan"),
     ("/status", "provider, tool, sesi, token"),
+    ("/mcp", "daftar server MCP dari legus.json"),
     ("/clear", "hapus riwayat sesi ini"),
     ("/model", "ganti provider: /model <nama>"),
     ("/mode", "preset izin: breeze, gale, hurricane"),
@@ -807,6 +814,7 @@ fn render(app: &mut App, terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) 
             }
             Some(Modal::ModelPicker(mp)) => draw_panel(f, &panel_model_picker(mp), col, parts[1].y),
             Some(Modal::Sessions(list)) => draw_panel(f, &panel_sessions(list), col, parts[1].y),
+            Some(Modal::Mcp(st)) => draw_panel(f, &panel_mcp(st), col, parts[1].y),
             Some(Modal::Palette(p)) => draw_panel(f, &panel_palette(p), col, parts[1].y),
             Some(Modal::Confirm(c)) => draw_panel(f, &panel_confirm(c), col, parts[1].y),
             None => {}
@@ -1109,6 +1117,52 @@ fn panel_sessions(list: &SessionList) -> Panel {
     }
 }
 
+fn mcp_state_from(mut servers: std::collections::HashMap<String, legus_config::McpServerConfig>) -> McpState {
+    let mut items: Vec<(String, String)> = servers
+        .drain()
+        .map(|(name, cfg)| {
+            let transport = if let Some(url) = cfg.url.as_deref().filter(|u| !u.is_empty()) {
+                format!("http  {url}")
+            } else {
+                let command = cfg.command.unwrap_or_default();
+                let args = cfg.args.join(" ");
+                if args.is_empty() {
+                    format!("stdio  {command}")
+                } else {
+                    format!("stdio  {command} {args}")
+                }
+            };
+            (name, transport)
+        })
+        .collect();
+    items.sort_by(|a, b| a.0.cmp(&b.0));
+    McpState { items }
+}
+
+fn panel_mcp(st: &McpState) -> Panel {
+    let items: Vec<PanelItem> = st
+        .items
+        .iter()
+        .map(|(name, transport)| PanelItem {
+            section: None,
+            label: name.clone(),
+            value: transport.clone(),
+        })
+        .collect();
+    Panel {
+        title: " MCP".to_string(),
+        search: None,
+        items,
+        sel: None,
+        note: if st.items.is_empty() {
+            Some("belum ada server MCP di legus.json (bagian mcp.servers)".to_string())
+        } else {
+            None
+        },
+        footer: vec![("esc", "tutup")],
+    }
+}
+
 fn panel_confirm(c: &Confirm) -> Panel {
     Panel {
         title: " Konfirmasi".to_string(),
@@ -1352,6 +1406,11 @@ fn handle_modal(
             }
             _ => {}
         },
+        Modal::Mcp(_) => {
+            if key.code == KeyCode::Esc {
+                keep = false;
+            }
+        }
         Modal::Sessions(list) => match key.code {
             KeyCode::Esc => keep = false,
             KeyCode::Up => list.sel = list.sel.saturating_sub(1),
@@ -2339,11 +2398,18 @@ fn run_command(app: &mut App, sessions: &mut SessionStore, registry: &Arc<Provid
                 .push(Modal::Settings(SettingsState::build(app, config)));
         }
         "/status" => {
+            let mcp_count = legus_config::load_mcp_servers()
+                .map(|m| m.len())
+                .unwrap_or(0);
             let info = format!(
-                "provider : {}\nmodel    : {}\ntool     : {}\nsesi     : {}\ntoken    : {}\ndirektori: {}",
-                app.provider, app.model, app.tools, app.session_id, app.usage.total(), app.cwd
+                "provider : {}\nmodel    : {}\ntool     : {}\nmcp      : {} server\nsesi     : {}\ntoken    : {}\ndirektori: {}",
+                app.provider, app.model, app.tools, mcp_count, app.session_id, app.usage.total(), app.cwd
             );
             app.push("info", &info);
+        }
+        "/mcp" => {
+            let servers = legus_config::load_mcp_servers().unwrap_or_default();
+            app.modals.push(Modal::Mcp(mcp_state_from(servers)));
         }
         "/mode" => {
             if arg.is_empty() {
@@ -2481,6 +2547,37 @@ mod tests {
         assert!(text.contains("kode"));
         assert!(!text.contains("**"));
         assert!(!text.contains('`'));
+    }
+
+    #[test]
+    fn test_mcp_state_from_sorts_and_formats_transport() {
+        use legus_config::McpServerConfig;
+        let mut map = std::collections::HashMap::new();
+        map.insert(
+            "zeta".to_string(),
+            McpServerConfig {
+                command: Some("npx".to_string()),
+                args: vec!["-y".to_string(), "srv".to_string()],
+                env: Default::default(),
+                url: None,
+                headers: Default::default(),
+            },
+        );
+        map.insert(
+            "alpha".to_string(),
+            McpServerConfig {
+                command: None,
+                args: vec![],
+                env: Default::default(),
+                url: Some("https://x/mcp".to_string()),
+                headers: Default::default(),
+            },
+        );
+        let st = mcp_state_from(map);
+        assert_eq!(st.items[0].0, "alpha");
+        assert_eq!(st.items[0].1, "http  https://x/mcp");
+        assert_eq!(st.items[1].0, "zeta");
+        assert_eq!(st.items[1].1, "stdio  npx -y srv");
     }
 
     #[test]

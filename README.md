@@ -134,6 +134,7 @@ shift+enter / ctrl+j   baris baru
 @                      pilih berkas
 /                      menu perintah
 /settings              atur provider, model, izin, tampilan
+/mcp                   daftar server MCP dari legus.json
 /sessions              daftar sesi
 /mode breeze|gale|hurricane   preset izin
 tab                    ganti mode plan/build
