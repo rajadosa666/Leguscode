@@ -1886,14 +1886,18 @@ fn render_chat(f: &mut ratatui::Frame, app: &App, area: Rect) {
 
 
 /// Entry point TUI.
-pub async fn run(provider_name: Option<&str>, session_id: Option<&str>) -> Result<()> {
+pub async fn run(
+    provider_name: Option<&str>,
+    session_id: Option<&str>,
+    perms: PermissionMode,
+) -> Result<()> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
-    let result = run_inner(&mut terminal, provider_name, session_id).await;
+    let result = run_inner(&mut terminal, provider_name, session_id, perms).await;
 
     let _ = disable_raw_mode();
     let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen, DisableMouseCapture);
@@ -1905,6 +1909,7 @@ async fn run_inner(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     provider_name: Option<&str>,
     session_id: Option<&str>,
+    perms: PermissionMode,
 ) -> Result<()> {
     let mut config = AppConfig::load().context("Gagal memuat konfigurasi")?;
     let mut registry = Arc::new(
@@ -1928,6 +1933,7 @@ async fn run_inner(
     sessions.ensure_session(&sid)?;
 
     let mut app = App::new(&pname, &model, &sid, tools.list().len());
+    app.perms = perms;
     refresh_sessions(&mut app, &sessions);
     for m in sessions.get_messages(&sid)? {
         if m.role != "tool" {

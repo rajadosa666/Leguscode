@@ -702,14 +702,10 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
- "legus-config",
- "legus-provider",
  "legus-runtime",
  "legus-session",
- "legus-tools",
  "legus-tui",
  "tokio",
- "uuid",
 ]
 
 [[package]]

@@ -6,11 +6,7 @@ edition = "2024"
 [dependencies]
 legus-runtime = { path = "../legus-runtime" }
 legus-tui = { path = "../legus-tui" }
-legus-provider = { path = "../legus-provider" }
-legus-config = { path = "../legus-config" }
 legus-session = { path = "../legus-session" }
-legus-tools = { path = "../legus-tools" }
-uuid = { workspace = true, features = ["v4"] }
 clap = { workspace = true, features = ["derive"] }
 anyhow = { workspace = true }
 tokio = { workspace = true }

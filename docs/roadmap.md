@@ -259,6 +259,14 @@ satu per satu.
 Setiap nomor berakhir dengan `cargo test`, CI Windows hijau, dan pembaruan
 bagian Status di dokumen ini.
 
+## Keputusan: TUI saja
+
+CLI non-interaktif dihapus. `legus` tanpa argumen membuka TUI; yang tersisa
+hanya flag nilai-awal (`--provider`, `--session`, `--continue`,
+`--permissions`) dan `--help`/`--version`. Perintah `run`, `undo`, `rewind`,
+dan `sessions` pindah ke dalam TUI sebagai `/undo`, `/rewind`, dan `/sessions`.
+Konsekuensinya: tidak ada lagi pemakaian dari skrip atau CI.
+
 ## Di luar cakupan
 
 - GUI desktop (proyek ini CLI/TUI).

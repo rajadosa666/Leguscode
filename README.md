@@ -98,59 +98,40 @@ tool LSP menjawab bahwa server belum diatur. Riwayat diringkas otomatis saat pem
 
 ## Pemakaian
 
+Legus hanya punya satu permukaan: TUI. Menjalankan `legus` tanpa argumen
+langsung membuka layar percakapan.
+
 ```sh
-# satu prompt, lalu keluar
-legus run -p groq "Baca README.md dan ringkas isinya"
-
-# tampilkan teks secara streaming ke stderr
-legus run -p groq --stream "Hitung 1 sampai 10"
-
-# izinkan agent menjalankan perintah shell
-legus run -p groq --allow-shell "jalankan cargo test"
-
-# mode plan: hanya membaca, tidak mengubah berkas
-legus run -p groq --plan "rencanakan refactor modul config"
-
-# lanjutkan sesi yang sama
-legus run -p groq --session s1 "Terima kasih"
-
-# lanjutkan sesi terakhir tanpa menyebut ID
-legus run -p groq --continue "lanjutkan pekerjaan tadi"
-
-# sisipkan isi berkas langsung ke prompt
-legus run -p groq "Ringkas @README.md"
-
-# batalkan perubahan berkas terakhir
-legus undo
-
-# kembalikan percakapan ke sebelum permintaan terakhir (berkas tidak diubah)
-legus rewind --session s1
-
-# TUI interaktif — tanpa subcommand pun langsung terbuka
-legus
-legus -p groq --continue
-
-# Layar awal: wordmark legus, kotak prompt, hint, dan status bar.
-#   ketik prompt, Enter kirim
-#   shift+enter / ctrl+j   baris baru
-#   @                      pilih berkas (autocomplete)
-#   /                      menu perintah
-#   /settings              atur provider, model, dan tampilan
-#   /sessions              daftar sesi, enter untuk membuka
-#   ctrl+k                 palette perintah (cari dan jalankan)
-#   ctrl+b                 tampilkan/sembunyikan sidebar sesi
-#   roda mouse             gulir percakapan; klik sidebar untuk pindah sesi
-#   tab                    ganti mode plan/build
-#   /mode breeze|gale|hurricane   preset izin
-#   esc                    batalkan agen yang berjalan
-#   pgup / pgdn / home / end   gulir riwayat
-#   f1                     bantuan
-#   ctrl+c                 keluar
-
-# kelola sesi
-legus sessions
-legus sessions -d s1
+legus                       # sesi baru
+legus -p groq               # pilih provider awal
+legus --continue            # lanjutkan sesi terakhir
+legus --session s1          # buka sesi tertentu
+legus --permissions hurricane
 ```
+
+Tombol di dalam TUI:
+
+```
+ketik prompt, Enter kirim
+shift+enter / ctrl+j   baris baru
+@                      pilih berkas
+/                      menu perintah
+/settings              atur provider, model, izin, tampilan
+/sessions              daftar sesi
+/mode breeze|gale|hurricane   preset izin
+tab                    ganti mode plan/build
+ctrl+b                 buka/tutup sidebar sesi
+ctrl+k                 palette perintah
+roda mouse             gulir; klik sidebar untuk pindah sesi
+esc                    batalkan agen yang berjalan
+pgup / pgdn / home / end   gulir riwayat
+f1                     bantuan
+ctrl+c                 keluar
+```
+
+Perintah yang dulu ada di CLI kini di TUI: `/undo` membatalkan perubahan berkas
+terakhir, `/rewind` mengembalikan pesan ke sebelum permintaan terakhir,
+`/new` memulai sesi baru.
 
 ## Build
 
