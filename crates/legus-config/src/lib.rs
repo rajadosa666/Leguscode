@@ -33,7 +33,9 @@ pub struct ProviderConfig {
 impl ProviderConfig {
     /// Timeout efektif untuk provider ini.
     pub fn timeout(&self) -> std::time::Duration {
-        std::time::Duration::from_secs(self.timeout_secs.unwrap_or(60))
+        // 0 berarti "selalu habis", bukan "tanpa batas".
+        let secs = self.timeout_secs.filter(|v| *v > 0).unwrap_or(60);
+        std::time::Duration::from_secs(secs)
     }
 }
 
@@ -120,8 +122,29 @@ impl AppConfig {
 
     /// Simpan ke jalur tertentu (dipakai pengujian).
     pub fn save_to(&self, path: &PathBuf) -> Result<()> {
-        let json = serde_json::to_string_pretty(self).context("Gagal serialisasi konfigurasi")?;
-        let tmp = path.with_extension("json.tmp");
+        // Pertahankan key yang tidak dikenal struct ini (mis. `mcp` dari versi
+        // lain), supaya satu simpan dari TUI tidak menghapusnya.
+        let mut merged: serde_json::Map<String, serde_json::Value> =
+            match std::fs::read_to_string(path)
+                .ok()
+                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            {
+                Some(serde_json::Value::Object(map)) => map,
+                _ => serde_json::Map::new(),
+            };
+        if let serde_json::Value::Object(new) =
+            serde_json::to_value(self).context("Gagal serialisasi konfigurasi")?
+        {
+            for (k, v) in new {
+                merged.insert(k, v);
+            }
+        }
+
+        let json = serde_json::to_string_pretty(&serde_json::Value::Object(merged))
+            .context("Gagal serialisasi konfigurasi")?;
+        // Nama unik agar dua instance tidak saling menimpa berkas sementara.
+        let file = path.file_name().unwrap_or_default().to_string_lossy().to_string();
+        let tmp = path.with_file_name(format!("{file}.{}.tmp", std::process::id()));
 
         std::fs::write(&tmp, &json).with_context(|| format!("Gagal menulis {tmp:?}"))?;
 
@@ -131,9 +154,16 @@ impl AppConfig {
             let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
         }
 
-        // `rename` tidak menimpa berkas yang sudah ada di Windows.
-        if std::fs::rename(&tmp, path).is_err() {
-            let _ = std::fs::remove_file(path);
+        #[cfg(windows)]
+        {
+            // `rename` tidak menimpa berkas yang sudah ada di Windows.
+            if std::fs::rename(&tmp, path).is_err() {
+                let _ = std::fs::remove_file(path);
+                std::fs::rename(&tmp, path).with_context(|| format!("Gagal mengganti {path:?}"))?;
+            }
+        }
+        #[cfg(not(windows))]
+        {
             std::fs::rename(&tmp, path).with_context(|| format!("Gagal mengganti {path:?}"))?;
         }
         Ok(())
@@ -146,7 +176,7 @@ impl AppConfig {
 
     /// Batas iterasi agent loop yang berlaku.
     pub fn max_iterations(&self) -> usize {
-        self.max_iterations.unwrap_or(10)
+        self.max_iterations.unwrap_or(10).max(1)
     }
 
     /// Batas konteks yang berlaku, dalam token.
@@ -208,6 +238,46 @@ mod tests {
         assert_eq!(p.timeout_secs, Some(30));
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_save_preserves_unknown_keys() {
+        let path = PathBuf::from("cfg_unknown_key_test.json");
+        std::fs::write(&path, r#"{"mcp":{"servers":{}},"default_provider":"groq"}"#).unwrap();
+
+        let cfg = AppConfig {
+            providers: HashMap::new(),
+            default_provider: Some("groq".to_string()),
+            max_iterations: None,
+            max_context_tokens: None,
+            compact_at_percent: None,
+            lsp: HashMap::new(),
+        };
+        cfg.save_to(&path).unwrap();
+
+        let raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(raw.get("mcp").is_some(), "key mcp harus dipertahankan");
+        assert_eq!(raw["default_provider"], "groq");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_odd_values_are_clamped() {
+        let mut cfg = AppConfig::default();
+        cfg.max_iterations = Some(0);
+        assert_eq!(cfg.max_iterations(), 1);
+
+        let provider = ProviderConfig {
+            r#type: ProviderType::OpenAICompatible,
+            base_url: None,
+            api_key: None,
+            model: "m".to_string(),
+            timeout_secs: Some(0),
+            price_in: None,
+            price_out: None,
+        };
+        assert_eq!(provider.timeout().as_secs(), 60);
     }
 
     #[test]
