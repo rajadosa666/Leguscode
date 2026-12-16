@@ -498,38 +498,80 @@ impl McpClient {
 #[derive(Default)]
 pub struct McpManager {
     pub(crate) clients: HashMap<String, McpClient>,
+    /// Konfigurasi terakhir, dipakai untuk menghubungkan ulang server.
+    servers: HashMap<String, McpServerConfig>,
+}
+
+/// Ringkasan status satu klien untuk panel `/mcp`.
+fn status_of(name: &str, client: &McpClient) -> crate::McpServerStatus {
+    let mut detail = format!("ok · {} tool", client.tools().len());
+    if client.supports_resources() {
+        detail.push_str(" · res");
+    }
+    if client.supports_prompts() {
+        detail.push_str(" · prm");
+    }
+    crate::McpServerStatus {
+        name: name.to_string(),
+        detail,
+    }
 }
 
 impl McpManager {
-    /// Jalankan semua server, kembalikan status per server.
+    /// Jalankan semua server secara paralel, kembalikan status per server.
     pub async fn start_all(
         &mut self,
         servers: &HashMap<String, McpServerConfig>,
     ) -> Vec<crate::McpServerStatus> {
-        let mut out = Vec::new();
+        self.servers = servers.clone();
+
+        let mut set = tokio::task::JoinSet::new();
         for (name, cfg) in servers {
-            match McpClient::start(name, cfg).await {
+            let name = name.clone();
+            let cfg = cfg.clone();
+            set.spawn(async move {
+                let res = McpClient::start(&name, &cfg).await;
+                (name, res)
+            });
+        }
+
+        let mut order: Vec<String> = servers.keys().cloned().collect();
+        order.sort();
+        let mut done: HashMap<String, crate::McpServerStatus> = HashMap::new();
+        while let Some(joined) = set.join_next().await {
+            let Ok((name, res)) = joined else { continue };
+            let status = match res {
                 Ok(client) => {
-                    let mut detail = format!("ok · {} tool", client.tools().len());
-                    if client.supports_resources() {
-                        detail.push_str(" · res");
-                    }
-                    if client.supports_prompts() {
-                        detail.push_str(" · prm");
-                    }
-                    out.push(crate::McpServerStatus {
-                        name: name.clone(),
-                        detail,
-                    });
+                    let status = status_of(&name, &client);
                     self.clients.insert(name.clone(), client);
+                    status
                 }
-                Err(e) => out.push(crate::McpServerStatus {
+                Err(e) => crate::McpServerStatus {
                     name: name.clone(),
                     detail: format!("gagal: {e}"),
-                }),
-            }
+                },
+            };
+            done.insert(name, status);
         }
-        out
+
+        order
+            .into_iter()
+            .filter_map(|name| done.remove(&name))
+            .collect()
+    }
+
+    /// Hubungkan ulang satu server dari konfigurasi terakhir.
+    /// Klien lama tetap dipakai bila percobaan baru gagal.
+    pub async fn restart(&mut self, name: &str) -> Option<crate::McpServerStatus> {
+        let cfg = self.servers.get(name)?.clone();
+        match McpClient::start(name, &cfg).await {
+            Ok(client) => {
+                let status = status_of(name, &client);
+                self.clients.insert(name.to_string(), client);
+                Some(status)
+            }
+            Err(_) => None,
+        }
     }
 }
 

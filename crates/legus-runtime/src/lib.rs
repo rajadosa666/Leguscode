@@ -1,6 +1,10 @@
 pub mod lsp;
 pub mod mcp;
 
+/// Klien LSP yang hidup lintas prompt (satu proses per bahasa).
+pub type LspPool =
+    std::sync::Arc<tokio::sync::Mutex<std::collections::HashMap<String, lsp::LspClient>>>;
+
 use anyhow::{Context, Result};
 use legus_config::AppConfig;
 use serde_json::Value;
@@ -144,9 +148,15 @@ fn expand_mentions(prompt: &str) -> String {
         {
             continue;
         }
-        if let Ok(content) = std::fs::read_to_string(rel) {
-            let limited: String = content.chars().take(4000).collect();
-            extra.push_str(&format!("\n\n--- isi {rel} ---\n{limited}"));
+        if let Ok(mut f) = std::fs::File::open(rel) {
+            // Baca maksimum 4000 byte agar @berkas-besar tidak memakan memori.
+            use std::io::Read;
+            let mut buf: Vec<u8> = Vec::new();
+            if f.by_ref().take(4000).read_to_end(&mut buf).is_ok() {
+                let content = String::from_utf8_lossy(&buf);
+                let limited: String = content.chars().take(4000).collect();
+                extra.push_str(&format!("\n\n--- isi {rel} ---\n{limited}"));
+            }
         }
     }
     if extra.is_empty() {
@@ -177,13 +187,39 @@ fn system_prompt() -> String {
     prompt
 }
 
+/// True bila subperintah git mengubah repo (bukan sekadar membaca).
+fn git_mutates(args: &Value) -> bool {
+    let sub = args
+        .get("args")
+        .and_then(|a| a.as_array())
+        .and_then(|a| a.first())
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    matches!(sub, "add" | "commit" | "branch")
+}
+
+/// Jalankan tool sinkron tanpa menahan worker runtime bila runtime multi-thread.
+fn run_blocking<F, R>(f: F) -> R
+where
+    F: FnOnce() -> R,
+{
+    let multi = tokio::runtime::Handle::try_current()
+        .map(|h| matches!(h.runtime_flavor(), tokio::runtime::RuntimeFlavor::MultiThread))
+        .unwrap_or(false);
+    if multi {
+        tokio::task::block_in_place(f)
+    } else {
+        f()
+    }
+}
+
 /// Jalankan tool LSP (`definition`, `references`, `diagnostics`) dengan
 /// server per bahasa yang dijalankan malas dan disimpan di `clients`.
 #[allow(clippy::too_many_arguments)]
 async fn run_lsp_tool(
     name: &str,
     args: &Value,
-    clients: &mut std::collections::HashMap<String, lsp::LspClient>,
+    pool: &LspPool,
     config: &AppConfig,
     free_paths: bool,
 ) -> Result<String> {
@@ -203,6 +239,7 @@ async fn run_lsp_tool(
         .get(lang)
         .ok_or_else(|| anyhow::anyhow!("server LSP untuk bahasa {lang} belum diatur di legus.json (lsp.{lang})"))?;
 
+    let mut clients = pool.lock().await;
     if !clients.contains_key(lang) {
         let root = std::env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf());
         let client = lsp::LspClient::start(server, &root).await?;
@@ -323,6 +360,40 @@ pub async fn run_agent(
     mcp: Option<&std::sync::Arc<tokio::sync::Mutex<mcp::McpManager>>>,
     depth: usize,
 ) -> Result<(String, Vec<Message>, Usage)> {
+    run_agent_with(
+        prompt,
+        provider_name,
+        registry,
+        config,
+        messages,
+        tool_registry,
+        tx,
+        perms,
+        mode,
+        mcp,
+        None,
+        depth,
+    )
+    .await
+}
+
+/// Seperti `run_agent`, tetapi klien MCP dan LSP dipegang pemanggil agar
+/// dipakai ulang untuk prompt berikutnya.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_agent_with(
+    prompt: &str,
+    provider_name: Option<&str>,
+    registry: &ProviderRegistry,
+    config: &AppConfig,
+    messages: Vec<Message>,
+    tool_registry: &ToolRegistry,
+    tx: Option<mpsc::UnboundedSender<UiEvent>>,
+    perms: PermissionMode,
+    mode: AgentMode,
+    mcp: Option<&std::sync::Arc<tokio::sync::Mutex<mcp::McpManager>>>,
+    lsp_pool: Option<&LspPool>,
+    depth: usize,
+) -> Result<(String, Vec<Message>, Usage)> {
     let provider = provider_name
         .and_then(|n| registry.get(n))
         .or_else(|| registry.default(config))
@@ -364,8 +435,11 @@ jangan menjalankan perintah shell. Rancang langkah lalu jelaskan rencananya.",
     };
 
     let max_iterations = config.max_iterations();
-    let mut lsp_clients: std::collections::HashMap<String, lsp::LspClient> =
-        std::collections::HashMap::new();
+    // Klien LSP dipegang pemanggil bila ada; tanpa itu pakai pool lokal.
+    let local_pool: LspPool = std::sync::Arc::new(tokio::sync::Mutex::new(
+        std::collections::HashMap::new(),
+    ));
+    let pool: &LspPool = lsp_pool.unwrap_or(&local_pool);
 
     // Klien MCP dimiliki pemanggil (TUI) dan dipakai ulang lintas prompt.
     let mut mcp_owner: std::collections::HashMap<String, (String, McpKind)> =
@@ -510,7 +584,7 @@ jangan menjalankan perintah shell. Rancang langkah lalu jelaskan rencananya.",
                         let _ = tx.send(UiEvent::Status(format!("subagent: {description}")));
                     }
 
-                    let nested = Box::pin(run_agent(
+                    let nested = Box::pin(run_agent_with(
                         sub_prompt,
                         Some(provider.name()),
                         registry,
@@ -521,6 +595,7 @@ jangan menjalankan perintah shell. Rancang langkah lalu jelaskan rencananya.",
                         PermissionMode::Breeze,
                         AgentMode::Plan,
                         None,
+                        lsp_pool,
                         depth + 1,
                     ))
                     .await;
@@ -560,12 +635,23 @@ jangan menjalankan perintah shell. Rancang langkah lalu jelaskan rencananya.",
                     continue;
                 }
 
+                // Mode plan hanya boleh membaca: git yang mengubah repo ditolak.
+                if mode == AgentMode::Plan
+                    && tool_call.name == "git"
+                    && git_mutates(&tool_call.arguments)
+                {
+                    let msg =
+                        "Mode plan: git add/commit/branch tidak dijalankan. Tekan tab untuk mode build.";
+                    all_messages.push(Message::tool(&tool_call.id, msg));
+                    continue;
+                }
+
                 // Tool LSP dijalankan oleh runtime karena butuh proses server.
                 if matches!(tool_call.name.as_str(), "definition" | "references" | "diagnostics") {
                     let out = match run_lsp_tool(
                         &tool_call.name,
                         &tool_call.arguments,
-                        &mut lsp_clients,
+                        pool,
                         config,
                         perms.free_paths(),
                     )
@@ -637,6 +723,11 @@ jangan menjalankan perintah shell. Rancang langkah lalu jelaskan rencananya.",
                                         refreshed = c.refresh_tools().await.is_ok();
                                     }
                                 }
+                                // Server yang mati di tengah sesi dicoba dihubungkan
+                                // ulang agar panggilan berikutnya tidak ikut gagal.
+                                if result.is_err() && mgr.restart(&server).await.is_some() {
+                                    refreshed = true;
+                                }
                                 if refreshed {
                                     mcp_owner.clear();
                                     mcp_tools.clear();
@@ -682,6 +773,8 @@ jangan menjalankan perintah shell. Rancang langkah lalu jelaskan rencananya.",
                 let needs_ask = match tool_call.name.as_str() {
                     "bash" => perms.asks_shell(),
                     "write" | "edit" => perms.asks_write(),
+                    // git yang mengubah repo ikut aturan tulis, bukan baca.
+                    "git" if git_mutates(&tool_call.arguments) => perms.asks_write(),
                     _ => false,
                 };
 
@@ -741,11 +834,13 @@ jangan menjalankan perintah shell. Rancang langkah lalu jelaskan rencananya.",
                         success: false,
                         output: msg,
                     }),
-                    None => tool_registry.execute(
-                        &tool_call.name,
-                        tool_call.arguments.clone(),
-                        perms.free_paths(),
-                    ),
+                    None => run_blocking(|| {
+                        tool_registry.execute(
+                            &tool_call.name,
+                            tool_call.arguments.clone(),
+                            perms.free_paths(),
+                        )
+                    }),
                 };
 
                 // Setelah edit/write berhasil, tempelkan diagnostik bila server
@@ -758,7 +853,8 @@ jangan menjalankan perintah shell. Rancang langkah lalu jelaskan rencananya.",
                             tool_call.arguments.get("path").and_then(|v| v.as_str())
                         {
                             if let Some(lang) = legus_config::language_for_path(path) {
-                                if let Some(client) = lsp_clients.get_mut(lang) {
+                                let mut clients = pool.lock().await;
+                                if let Some(client) = clients.get_mut(lang) {
                                     let p = Path::new(path);
                                     if client.open_document(p, lang).await.is_ok() {
                                         let diags = client.diagnostics(p).await;
@@ -815,7 +911,16 @@ jangan menjalankan perintah shell. Rancang langkah lalu jelaskan rencananya.",
 pub fn estimate_tokens(messages: &[Message]) -> usize {
     messages
         .iter()
-        .map(|m| m.content.chars().count())
+        .map(|m| {
+            // Argumen tool call ikut dihitung: tulisan besar bisa memenuhi konteks.
+            let args = m
+                .tool_calls
+                .as_ref()
+                .and_then(|c| serde_json::to_string(c).ok())
+                .map(|s| s.len())
+                .unwrap_or(0);
+            m.content.chars().count() + args
+        })
         .sum::<usize>()
         / 4
 }

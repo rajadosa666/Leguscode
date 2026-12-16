@@ -8,7 +8,9 @@ use crossterm::terminal::{
 };
 use legus_config::{AppConfig, ProviderConfig, ProviderType};
 use legus_provider::{Message, ProviderRegistry, Usage};
-use legus_runtime::{default_tool_registry, run_agent, AgentMode, PermissionMode, UiEvent};
+use legus_runtime::{
+    default_tool_registry, run_agent_with, AgentMode, McpServerStatus, PermissionMode, UiEvent,
+};
 use legus_session::SessionStore;
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -231,6 +233,7 @@ struct SessionList {
 /// Daftar server MCP dari konfigurasi.
 struct McpState {
     items: Vec<(String, String, String)>, // nama, transport, status
+    sel: usize,
 }
 
 /// Pemilih model untuk satu provider.
@@ -400,6 +403,14 @@ struct App {
     mcp_status: Vec<(String, String)>,
     /// Klien MCP yang hidup selama aplikasi (dinyalakan saat TUI mulai).
     mcp: Arc<tokio::sync::Mutex<legus_runtime::mcp::McpManager>>,
+    /// Klien LSP yang hidup selama aplikasi, sama seperti MCP.
+    lsp: legus_runtime::LspPool,
+    /// Cache baris percakapan: (lebar area, versi item, baris).
+    chat_cache: Option<(u16, u64, Vec<Line<'static>>)>,
+    /// Naik setiap isi `items` berubah; dipakai cache di atas.
+    items_version: u64,
+    /// Perlu gambar ulang pada frame berikutnya.
+    dirty: bool,
     /// Sidebar sesi di kiri.
     sidebar: bool,
     accent_idx: usize,
@@ -451,6 +462,10 @@ impl App {
             queued: VecDeque::new(),
             mcp_status: Vec::new(),
             mcp: Arc::new(tokio::sync::Mutex::new(legus_runtime::mcp::McpManager::default())),
+            lsp: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
+            chat_cache: None,
+            items_version: 0,
+            dirty: true,
             sidebar: true,
             accent_idx: 0,
             sessions: Vec::new(),
@@ -468,6 +483,7 @@ impl App {
             text: text.to_string(),
             meta: None,
         });
+        self.items_version = self.items_version.wrapping_add(1);
     }
 
     fn insert_char(&mut self, c: char) {
@@ -1142,7 +1158,7 @@ fn mcp_state_from(mut servers: std::collections::HashMap<String, legus_config::M
         })
         .collect();
     items.sort_by(|a, b| a.0.cmp(&b.0));
-    McpState { items }
+    McpState { items, sel: 0 }
 }
 
 fn panel_mcp(st: &McpState) -> Panel {
@@ -1167,13 +1183,17 @@ fn panel_mcp(st: &McpState) -> Panel {
         title: " MCP".to_string(),
         search: None,
         items,
-        sel: None,
+        sel: Some(st.sel.min(st.items.len().saturating_sub(1))),
         note: if st.items.is_empty() {
             Some("belum ada server MCP di legus.json (bagian mcp.servers)".to_string())
         } else {
             None
         },
-        footer: vec![("esc", "tutup")],
+        footer: vec![
+            ("↑↓", "pilih"),
+            ("r", "hubungkan ulang"),
+            ("esc", "tutup"),
+        ],
     }
 }
 
@@ -1420,11 +1440,35 @@ fn handle_modal(
             }
             _ => {}
         },
-        Modal::Mcp(_) => {
-            if key.code == KeyCode::Esc {
-                keep = false;
+        Modal::Mcp(st) => match key.code {
+            KeyCode::Esc => keep = false,
+            KeyCode::Up => st.sel = st.sel.saturating_sub(1),
+            KeyCode::Down => {
+                if st.sel + 1 < st.items.len() {
+                    st.sel += 1;
+                }
             }
-        }
+            KeyCode::Char('r') => {
+                if let Some(row) = st.items.get_mut(st.sel) {
+                    row.2 = "menghubungkan…".to_string();
+                    let name = row.0.clone();
+                    let mcp = app.mcp.clone();
+                    let tx2 = tx.clone();
+                    tokio::spawn(async move {
+                        let status = {
+                            let mut mgr = mcp.lock().await;
+                            mgr.restart(&name).await
+                        };
+                        let list = vec![status.unwrap_or_else(|| McpServerStatus {
+                            name: name.clone(),
+                            detail: "gagal: server tidak menjawab".to_string(),
+                        })];
+                        let _ = tx2.send(UiEvent::McpStatus(list));
+                    });
+                }
+            }
+            _ => {}
+        },
         Modal::Sessions(list) => match key.code {
             KeyCode::Esc => keep = false,
             KeyCode::Up => list.sel = list.sel.saturating_sub(1),
@@ -1664,17 +1708,27 @@ fn delete_provider(
 
 /// Muat ulang daftar sesi untuk sidebar.
 fn refresh_sessions(app: &mut App, store: &SessionStore) {
-    let rows = store.list_sessions().unwrap_or_default();
+    let rows = store.list_sessions_with_preview().unwrap_or_default();
     app.sessions = rows
         .into_iter()
-        .map(|(id, time)| {
-            let title = store.preview(&id).unwrap_or_default();
-            (id, title, time.chars().take(16).collect())
+        .map(|(id, time, first)| {
+            (id, session_title(&first), time.chars().take(16).collect())
         })
         .collect();
     if let Some(pos) = app.sessions.iter().position(|(id, _, _)| *id == app.session_id) {
         app.sidebar_sel = pos;
     }
+}
+
+/// Judul sesi: baris pertama, dipotong 48 karakter.
+fn session_title(text: &str) -> String {
+    text.lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .take(48)
+        .collect()
 }
 
 /// Jam UTC dalam bentuk HH:MM. Cukup untuk stempel waktu pesan.
@@ -1808,6 +1862,7 @@ fn open_session(app: &mut App, id: &str, store: &SessionStore) {
     app.session_id = id.to_string();
     app.sidebar_follow = true;
     app.items.clear();
+    app.chat_cache = None;
     app.partial.clear();
     app.scroll_back = 0;
     if let Ok(msgs) = store.get_messages(id) {
@@ -1875,13 +1930,49 @@ fn wrap_text(text: &str, avail: usize) -> Vec<String> {
 }
 
 /// Percakapan: prompt user ditandai balok biru di kiri, jawaban polos.
-fn render_chat(f: &mut ratatui::Frame, app: &App, area: Rect) {
+fn render_chat(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
     let width = area.width as usize;
-    let indent = 2usize;
-    let avail = width.saturating_sub(indent);
+    let avail = width.saturating_sub(2).max(8);
+
+    // Bungkus ulang hanya bila isi atau lebar berubah.
+    let fresh = match &app.chat_cache {
+        Some((w, v, _)) => *w != area.width || *v != app.items_version,
+        None => true,
+    };
+    if fresh {
+        app.chat_cache = Some((area.width, app.items_version, build_chat_lines(&app.items, avail)));
+    }
+    let mut lines: Vec<Line> = app
+        .chat_cache
+        .as_ref()
+        .map(|(_, _, l)| l.clone())
+        .unwrap_or_default();
+
+    if !app.partial.is_empty() {
+        for line in wrap_text(&app.partial, avail) {
+            lines.push(Line::from(vec![
+                Span::raw("  "),
+                Span::styled(line, Style::default().fg(theme::TEXT)),
+            ]));
+        }
+    }
+
+    let para = Paragraph::new(lines);
+    let total = para.line_count(area.width);
+    let scroll = scroll_offset(total, area.height as usize, app.scroll_back);
+    f.render_widget(para.scroll((scroll, 0)), area);
+
+    // Penggulung di tepi kanan bila isi melebihi tinggi layar.
+    if total > area.height as usize && area.height > 0 {
+        draw_scrollbar(f, area, total, scroll);
+    }
+}
+
+/// Susun baris tetap untuk seluruh transkrip.
+fn build_chat_lines(items: &[Item], avail: usize) -> Vec<Line<'static>> {
     let mut lines: Vec<Line> = Vec::new();
 
-    for item in &app.items {
+    for item in items {
         if item.role == "assistant" && item.text.trim().is_empty() {
             continue;
         }
@@ -1935,24 +2026,7 @@ fn render_chat(f: &mut ratatui::Frame, app: &App, area: Rect) {
         lines.push(Line::from(""));
     }
 
-    if !app.partial.is_empty() {
-        for line in wrap_text(&app.partial, avail) {
-            lines.push(Line::from(vec![
-                Span::raw("  "),
-                Span::styled(line, Style::default().fg(theme::TEXT)),
-            ]));
-        }
-    }
-
-    let para = Paragraph::new(lines);
-    let total = para.line_count(area.width);
-    let scroll = scroll_offset(total, area.height as usize, app.scroll_back);
-    f.render_widget(para.scroll((scroll, 0)), area);
-
-    // Penggulung di tepi kanan bila isi melebihi tinggi layar.
-    if total > area.height as usize && area.height > 0 {
-        draw_scrollbar(f, area, total, scroll);
-    }
+    lines
 }
 
 
@@ -2031,7 +2105,12 @@ async fn run_inner(
 
     loop {
         app.tick = app.tick.wrapping_add(1);
-        render(&mut app, terminal)?;
+        // Animasi perlu frame rutin; selain itu gambar hanya saat ada perubahan.
+        let animating = app.animations && (app.running || !app.pending_permission.is_empty());
+        if app.dirty || animating {
+            render(&mut app, terminal)?;
+            app.dirty = false;
+        }
 
         if app.quit {
             break;
@@ -2050,14 +2129,19 @@ async fn run_inner(
                             &tools,
                             &mut sessions,
                         );
+                        app.dirty = true;
                     }
                 }
-                Event::Mouse(me) => handle_mouse(&mut app, me, &mut sessions),
+                Event::Mouse(me) => {
+                    handle_mouse(&mut app, me, &mut sessions);
+                    app.dirty = true;
+                }
                 _ => {}
             }
         }
 
         while let Ok(ev) = rx.try_recv() {
+            app.dirty = true;
             match ev {
                 UiEvent::AssistantText(t) => app.partial.push_str(&t),
                 UiEvent::Status(s) => app.status = s,
@@ -2124,6 +2208,7 @@ async fn run_inner(
                                 clock(),
                                 d.as_secs_f64()
                             ));
+                            app.items_version = app.items_version.wrapping_add(1);
                         }
                     }
                     app.running = false;
@@ -2169,10 +2254,19 @@ fn handle_key(
         return;
     }
 
-    if let Some((_, reply)) = app.pending_permission.pop_front() {
-        let allow = matches!(key.code, KeyCode::Char('y') | KeyCode::Char('Y'));
-        let _ = reply.send(allow);
-        app.status = "thinking…".to_string();
+    // Izin shell: hanya y/n (esc = tolak). Tombol lain diabaikan.
+    if !app.pending_permission.is_empty() {
+        let allow = match key.code {
+            KeyCode::Char('y') | KeyCode::Char('Y') => Some(true),
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => Some(false),
+            _ => None,
+        };
+        if let Some(allow) = allow {
+            if let Some((_, reply)) = app.pending_permission.pop_front() {
+                let _ = reply.send(allow);
+                app.status = "thinking…".to_string();
+            }
+        }
         return;
     }
 
@@ -2186,15 +2280,34 @@ fn handle_key(
             app.sidebar = !app.sidebar;
             refresh_sessions(app, sessions);
         }
-        KeyCode::Char('c') if ctrl => app.quit = true,
-        KeyCode::Char('d') if ctrl => app.quit = true,
+        KeyCode::Char('c') if ctrl => {
+            legus_tools::cancel_running();
+            app.quit = true;
+        }
+        KeyCode::Char('d') if ctrl => {
+            legus_tools::cancel_running();
+            app.quit = true;
+        }
         KeyCode::Esc => {
             if app.popup.is_some() {
                 app.popup = None;
             } else if app.running {
-                // Batalkan agen alih-alih keluar aplikasi.
+                // Batalkan agen dan perintah shell yang sedang berjalan.
+                legus_tools::cancel_running();
                 if let Some(h) = app.task.take() {
                     h.abort();
+                }
+                // Teks yang sudah di-stream tetap disimpan ke sesi asal.
+                let partial = app.partial.trim().to_string();
+                if !partial.is_empty() {
+                    let sid = app
+                        .run_session
+                        .clone()
+                        .unwrap_or_else(|| app.session_id.clone());
+                    let _ = sessions.add_message(&sid, "assistant", &partial);
+                    if sid == app.session_id {
+                        app.push("assistant", &partial);
+                    }
                 }
                 app.running = false;
                 app.started = None;
@@ -2410,22 +2523,23 @@ fn run_command(
         }
         "/clear" => {
             app.items.clear();
+            app.chat_cache = None;
             let _ = sessions.clear_messages(&app.session_id);
             app.push("info", "riwayat dibersihkan");
         }
         "/sessions" => {
-            let rows = sessions.list_sessions().unwrap_or_default();
+            let rows = sessions.list_sessions_with_preview().unwrap_or_default();
             let items: Vec<(String, String, String)> = rows
                 .into_iter()
-                .map(|(id, time)| {
-                    let title = sessions.preview(&id).unwrap_or_default();
-                    (id, title, time.chars().take(16).collect())
+                .map(|(id, time, first)| {
+                    (id, session_title(&first), time.chars().take(16).collect())
                 })
                 .collect();
             app.modals.push(Modal::Sessions(SessionList { items, sel: 0 }));
         }
         "/new" => {
             app.items.clear();
+            app.chat_cache = None;
             app.session_id = Uuid::new_v4().to_string();
             let _ = sessions.ensure_session(&app.session_id);
             app.push("info", "sesi baru");
@@ -2541,9 +2655,10 @@ fn send_prompt(
     let mode = app.mode;
     let perms = app.perms;
     let mcp = app.mcp.clone();
+    let lsp = app.lsp.clone();
 
     app.task = Some(tokio::spawn(async move {
-        match run_agent(
+        match run_agent_with(
             &prompt,
             Some(&provider),
             &registry2,
@@ -2554,6 +2669,7 @@ fn send_prompt(
             perms,
             mode,
             Some(&mcp),
+            Some(&lsp),
             0,
         )
         .await

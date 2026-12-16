@@ -19,6 +19,16 @@ fn backoff_delay(attempt: u32) -> Duration {
     Duration::from_millis(500 * 2u64.pow(attempt.saturating_sub(1)))
 }
 
+/// Jeda retry: hormati `Retry-After` bila ada, dengan batas atas 30 detik.
+fn retry_delay(attempt: u32, resp: &reqwest::Response) -> Duration {
+    resp.headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map(|s| Duration::from_secs(s.min(30)))
+        .unwrap_or_else(|| backoff_delay(attempt))
+}
+
 /// Pesan dalam percakapan LLM.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Message {
@@ -301,10 +311,11 @@ impl OpenAICompatibleProvider {
                 return Ok(resp);
             }
 
+            let delay = retry_delay(attempt, &resp);
             let text = resp.text().await.unwrap_or_default();
             let retryable = matches!(status.as_u16(), 408 | 409 | 429 | 500 | 502 | 503 | 504);
             if retryable && attempt < MAX_ATTEMPTS {
-                tokio::time::sleep(backoff_delay(attempt)).await;
+                tokio::time::sleep(delay).await;
                 continue;
             }
             return Err(anyhow::anyhow!(
@@ -620,6 +631,25 @@ impl Provider for AnthropicProvider {
         tools: &[Tool],
         on_delta: Option<DeltaFn<'_>>,
     ) -> Result<Completion> {
+        match on_delta {
+            Some(cb) => {
+                let body = self.request_body(messages, tools, true);
+                let resp = self.send(&body).await?;
+                self.read_stream(resp, cb).await
+            }
+            None => {
+                let body = self.request_body(messages, tools, false);
+                let resp = self.send(&body).await?;
+                let raw = resp.text().await.context("Gagal membaca respons Anthropic")?;
+                self.parse_anthropic(&raw)
+            }
+        }
+    }
+}
+
+impl AnthropicProvider {
+    /// Susun body permintaan; `stream` menyalakan SSE.
+    fn request_body(&self, messages: &[Message], tools: &[Tool], stream: bool) -> Value {
         let (system, msgs) = self.build_messages(messages);
 
         let mut body = serde_json::json!({
@@ -647,7 +677,16 @@ impl Provider for AnthropicProvider {
                 .unwrap()
                 .insert("tools".to_string(), Value::Array(t));
         }
+        if stream {
+            body.as_object_mut()
+                .unwrap()
+                .insert("stream".to_string(), Value::Bool(true));
+        }
+        body
+    }
 
+    /// Kirim permintaan dengan retry untuk status sementara.
+    async fn send(&self, body: &Value) -> Result<reqwest::Response> {
         let url = format!("{}/messages", self.base_url);
         let mut last_error = String::new();
         for attempt in 1..=MAX_ATTEMPTS {
@@ -657,7 +696,7 @@ impl Provider for AnthropicProvider {
                     .post(&url)
                     .header("x-api-key", &self.api_key)
                     .header("anthropic-version", "2023-06-01")
-                    .json(&body)
+                    .json(body)
                     .send(),
             )
             .await
@@ -665,15 +704,16 @@ impl Provider for AnthropicProvider {
             .context("Gagal mengirim permintaan ke Anthropic")?;
 
             let status = resp.status();
-            let raw = resp.text().await.context("Gagal membaca respons Anthropic")?;
             if status.is_success() {
-                return self.parse_anthropic(&raw, on_delta);
+                return Ok(resp);
             }
 
-            let retryable = matches!(status.as_u16(), 408 | 409 | 429 | 500 | 502 | 503 | 504);
+            let delay = retry_delay(attempt, &resp);
+            let raw = resp.text().await.context("Gagal membaca respons Anthropic")?;
             last_error = format!("Provider {} mengembalikan status {}: {}", self.name, status, raw);
+            let retryable = matches!(status.as_u16(), 408 | 409 | 429 | 500 | 502 | 503 | 504);
             if retryable && attempt < MAX_ATTEMPTS {
-                tokio::time::sleep(backoff_delay(attempt)).await;
+                tokio::time::sleep(delay).await;
                 continue;
             }
             break;
@@ -681,11 +721,121 @@ impl Provider for AnthropicProvider {
 
         Err(anyhow::anyhow!(last_error))
     }
-}
 
-impl AnthropicProvider {
-    /// Urai respons Anthropic menjadi Completion.
-    fn parse_anthropic(&self, raw: &str, on_delta: Option<DeltaFn<'_>>) -> Result<Completion> {
+    /// Baca SSE Anthropic: teks dan tool_use dirakit dari delta.
+    async fn read_stream(
+        &self,
+        resp: reqwest::Response,
+        on_delta: DeltaFn<'_>,
+    ) -> Result<Completion> {
+        let mut text = String::new();
+        let mut calls: Vec<ToolCall> = Vec::new();
+        let mut usage = Usage::default();
+        let mut buf = String::new();
+        // (id, name, argumen) untuk blok tool_use yang sedang dirakit.
+        let mut current: Option<(String, String, String)> = None;
+        let mut stream = resp.bytes_stream();
+
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.context("Gagal membaca stream Anthropic")?;
+            buf.push_str(&String::from_utf8_lossy(&chunk));
+
+            while let Some(pos) = buf.find('\n') {
+                let line = buf[..pos].trim_end_matches('\r').to_string();
+                buf.drain(..=pos);
+                let Some(v) = sse_json(&line) else { continue };
+
+                match v.get("type").and_then(|t| t.as_str()) {
+                    Some("message_start") => {
+                        if let Some(u) = v.pointer("/message/usage") {
+                            usage.prompt_tokens =
+                                u.get("input_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+                        }
+                    }
+                    Some("content_block_start") => {
+                        let block = v.get("content_block");
+                        if block.and_then(|b| b.get("type")).and_then(|t| t.as_str())
+                            == Some("tool_use")
+                        {
+                            current = Some((
+                                block
+                                    .and_then(|b| b.get("id"))
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or_default()
+                                    .to_string(),
+                                block
+                                    .and_then(|b| b.get("name"))
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or_default()
+                                    .to_string(),
+                                String::new(),
+                            ));
+                        }
+                    }
+                    Some("content_block_delta") => {
+                        let delta = v.get("delta");
+                        match delta.and_then(|d| d.get("type")).and_then(|t| t.as_str()) {
+                            Some("text_delta") => {
+                                if let Some(piece) =
+                                    delta.and_then(|d| d.get("text")).and_then(|x| x.as_str())
+                                {
+                                    if !piece.is_empty() {
+                                        text.push_str(piece);
+                                        on_delta(piece.to_string());
+                                    }
+                                }
+                            }
+                            Some("input_json_delta") => {
+                                if let Some(p) = delta
+                                    .and_then(|d| d.get("partial_json"))
+                                    .and_then(|x| x.as_str())
+                                {
+                                    if let Some((_, _, args)) = current.as_mut() {
+                                        args.push_str(p);
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    Some("content_block_stop") => {
+                        if let Some((id, name, args)) = current.take() {
+                            let arguments = if args.trim().is_empty() {
+                                serde_json::json!({})
+                            } else {
+                                serde_json::from_str::<Value>(&args).with_context(|| {
+                                    format!("argumen untuk tool '{name}' tidak valid: {args}")
+                                })?
+                            };
+                            calls.push(ToolCall {
+                                id,
+                                name,
+                                arguments,
+                            });
+                        }
+                    }
+                    Some("message_delta") => {
+                        if let Some(o) = v
+                            .pointer("/usage/output_tokens")
+                            .and_then(|x| x.as_u64())
+                        {
+                            usage.completion_tokens = o;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        Ok(Completion {
+            text: if text.is_empty() { None } else { Some(text) },
+            tool_calls: if calls.is_empty() { None } else { Some(calls) },
+            usage: if usage.total() == 0 { None } else { Some(usage) },
+        })
+    }
+
+    /// Urai respons Anthropic (non-streaming) menjadi Completion.
+    fn parse_anthropic(&self, raw: &str) -> Result<Completion> {
         let value: Value =
             serde_json::from_str(raw).context("Gagal menguraikan respons Anthropic")?;
         let blocks = value
@@ -718,12 +868,6 @@ impl AnthropicProvider {
                     });
                 }
                 _ => {}
-            }
-        }
-
-        if let Some(cb) = on_delta {
-            if !text.is_empty() {
-                cb(text.clone());
             }
         }
 

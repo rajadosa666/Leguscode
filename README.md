@@ -185,19 +185,19 @@ CC_x86_64_unknown_linux_musl=musl-gcc \
 ./target/x86_64-unknown-linux-musl/release/legus --help
 ```
 
-## Uji manual di Windows
+## Uji manual
 
 Belum ada build MSVC yang dijalankan dari lingkungan pengembangan utama, jadi
 daftar ini wajib dicoba setelah `legus.exe` tersedia:
 
 1. `legus.exe --help`
-2. `legus.exe run -p groq "Baca README.md"`
-3. `legus.exe run -p groq "cari semua .rs"` — cek `glob` dengan pemisah `\`
-4. `legus.exe run -p groq --allow-shell "dir"` — cek cabang `cmd /C`
-5. `legus.exe run -p groq "git status"`
-6. `legus.exe undo`
-7. `legus.exe tui -p groq` — raw mode, PgUp/PgDn, `/help`
-8. Edit berkas CRLF, pastikan akhir baris tidak berubah jadi LF
+2. `legus.exe` — TUI terbuka, ketik prompt lalu Enter
+3. `@` di kotak prompt — daftar berkas muncul, Tab/Enter memilih
+4. `/help`, `/status`, `/mcp`, `/sessions`, `/mode plan`, `/undo`
+5. `esc` saat agen berjalan — agen berhenti dan teks yang sudah tampil disimpan
+6. Edit berkas berakhiran CRLF, pastikan akhir baris tidak berubah jadi LF
+7. `ctrl+b` buka/tutup sidebar, klik satu sesi untuk berpindah
+8. `npm i -g leguscode` lalu `legus` — shim memilih biner Windows/Linux
 
 CI Windows (`.github/workflows/ci.yml`) menjalankan build dan test otomatis.
 Rilis npm dipicu oleh tag `v*` lewat `.github/workflows/npm-release.yml`.

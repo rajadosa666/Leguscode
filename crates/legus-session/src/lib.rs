@@ -2,7 +2,6 @@ use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use uuid::Uuid;
 
 /// Sebuah pesan dalam riwayat percakapan.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -73,16 +72,6 @@ impl SessionStore {
         )?;
 
         Ok(Self { conn })
-    }
-
-    /// Buat sesi baru dan kembalikan ID-nya.
-    pub fn create_session(&mut self) -> Result<String> {
-        let id = Uuid::new_v4().to_string();
-        self.conn.execute(
-            "INSERT INTO sessions (id) VALUES (?1)",
-            params![id],
-        )?;
-        Ok(id)
     }
 
     /// Pastikan sesi dengan ID tertentu sudah ada (buat jika belum).
@@ -172,21 +161,27 @@ impl SessionStore {
         Ok(Some(removed))
     }
 
-    /// Cuplikan pesan user pertama, dipakai sebagai judul sesi.
-    pub fn preview(&self, session_id: &str) -> Option<String> {
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT content FROM messages WHERE session_id = ?1 AND role = 'user' ORDER BY id ASC LIMIT 1",
-            )
-            .ok()?;
-        let text: Option<String> = stmt
-            .query_row(params![session_id], |row| row.get(0))
-            .ok();
-        text.map(|t| {
-            let one_line = t.lines().next().unwrap_or("").trim().to_string();
-            one_line.chars().take(48).collect()
-        })
+    /// Daftar sesi beserta isi pesan user pertama, dalam satu query.
+    pub fn list_sessions_with_preview(&self) -> Result<Vec<(String, String, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT s.id, s.updated_at,
+                    (SELECT content FROM messages m
+                     WHERE m.session_id = s.id AND m.role = 'user'
+                     ORDER BY m.id ASC LIMIT 1)
+             FROM sessions s
+             ORDER BY s.updated_at DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let id: String = row.get(0)?;
+            let time: String = row.get(1)?;
+            let first: Option<String> = row.get(2)?;
+            Ok((id, time, first.unwrap_or_default()))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
     }
 
     /// Hapus semua pesan dalam sesi (sesi tetap ada).
@@ -215,23 +210,6 @@ impl SessionStore {
         Ok(out)
     }
 
-    /// Hapus sesi beserta seluruh pesannya.
-    pub fn delete_session(&mut self, session_id: &str) -> Result<()> {
-        // Hapus anak lebih dulu agar tidak melanggar foreign key.
-        self.conn.execute(
-            "DELETE FROM checkpoints WHERE session_id = ?1",
-            params![session_id],
-        )?;
-        self.conn.execute(
-            "DELETE FROM messages WHERE session_id = ?1",
-            params![session_id],
-        )?;
-        self.conn.execute(
-            "DELETE FROM sessions WHERE id = ?1",
-            params![session_id],
-        )?;
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -282,20 +260,6 @@ mod tests {
     }
 
     #[test]
-    fn test_delete_session_removes_checkpoints() {
-        let path = temp_db_path();
-        let mut store = SessionStore::open(&path).unwrap();
-        store.ensure_session("s").unwrap();
-        store.add_message("s", "user", "a").unwrap();
-        store.checkpoint("s").unwrap();
-        store.delete_session("s").unwrap();
-
-        assert!(store.rewind("s").unwrap().is_none());
-        assert!(store.list_sessions().unwrap().is_empty());
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
     fn test_clear_messages_keeps_session() {
         let path = temp_db_path();
         let mut store = SessionStore::open(&path).unwrap();
@@ -324,6 +288,22 @@ mod tests {
         assert_eq!(msgs[0].content, "halo");
         assert_eq!(msgs[1].role, "assistant");
         assert_eq!(msgs[1].content, "hai juga");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_list_sessions_with_preview() {
+        let path = temp_db_path();
+        let mut store = SessionStore::open(&path).unwrap();
+        store.ensure_session("p").unwrap();
+        store.add_message("p", "assistant", "awal").unwrap();
+        store.add_message("p", "user", "halo\ndunia").unwrap();
+
+        let rows = store.list_sessions_with_preview().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, "p");
+        assert!(rows[0].2.starts_with("halo"), "judul dari pesan user pertama");
+
         let _ = std::fs::remove_file(&path);
     }
 }

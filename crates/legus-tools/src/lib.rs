@@ -131,8 +131,29 @@ fn read_file(args: Value, allow_outside: bool) -> Result<ToolResult> {
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow::anyhow!("'path' diperlukan untuk tool read"))?;
     let p = validate_path(path, allow_outside)?;
-    let content = std::fs::read_to_string(&p)
+
+    // Batas baca: berkas besar tidak boleh masuk memori dan konteks sekaligus.
+    const MAX_BYTES: u64 = 1024 * 1024;
+    let mut file = std::fs::File::open(&p)
+        .with_context(|| format!("Gagal membuka {}", p.display()))?;
+    let mut buf: Vec<u8> = Vec::new();
+    use std::io::Read;
+    file.by_ref()
+        .take(MAX_BYTES + 1)
+        .read_to_end(&mut buf)
         .with_context(|| format!("Gagal membaca {}", p.display()))?;
+    let truncated = buf.len() as u64 > MAX_BYTES;
+    buf.truncate(MAX_BYTES as usize);
+
+    let mut content = String::from_utf8_lossy(&buf).to_string();
+    if truncated {
+        // Potong di batas baris agar potongan terakhir tidak setengah karakter.
+        if let Some(cut) = content.rfind('\n') {
+            content.truncate(cut + 1);
+        }
+        content.push_str("\n… (berkas lebih dari 1 MB; hanya bagian awal yang ditampilkan)\n");
+    }
+
     Ok(ToolResult {
         success: true,
         output: content,
@@ -196,6 +217,23 @@ fn record_backup_at(path: &std::path::Path, previous: Option<&str>, log: &str) -
     });
     let mut line = serde_json::to_string(&entry)?;
     line.push('\n');
+
+    // Pangkas riwayat lama agar log cadangan tidak tumbuh tanpa batas.
+    // Hanya dibaca ulang saat berkas sudah besar, supaya menulis tidak lambat.
+    const MAX_BACKUP_BYTES: u64 = 2 * 1024 * 1024;
+    const MAX_BACKUPS: usize = 200;
+    let size = std::fs::metadata(log).map(|m| m.len()).unwrap_or(0);
+    if size > MAX_BACKUP_BYTES {
+        let existing = std::fs::read_to_string(log).unwrap_or_default();
+        let kept: Vec<&str> = existing.lines().filter(|l| !l.trim().is_empty()).collect();
+        let keep = kept.len().min(MAX_BACKUPS - 1);
+        let mut trimmed = kept[kept.len() - keep..].join("\n");
+        if !trimmed.is_empty() {
+            trimmed.push('\n');
+        }
+        std::fs::write(log, trimmed)?;
+    }
+
     use std::io::Write;
     let mut f = std::fs::OpenOptions::new()
         .create(true)
@@ -294,10 +332,19 @@ fn write_file(args: Value, allow_outside: bool) -> Result<ToolResult> {
 
 /// Ganti blok teks. Cocok persis dulu; bila gagal, cocokkan per baris dengan
 /// mengabaikan spasi di awal/akhir baris agar model tidak perlu menyalin
-/// indentasi dengan tepat.
+/// indentasi dengan tepat. Baris kosong di dalam blok dilewati saat mencocokkan,
+/// jadi `new` harus memuatnya bila ingin dipertahankan.
 fn replace_fuzzy(content: &str, old: &str, new: &str) -> Option<String> {
-    if content.contains(old) {
-        return Some(content.replace(old, new));
+    if let Some(pos) = content.find(old) {
+        // Ganti satu kemunculan saja. Bila ada lagi, permintaannya ambigu.
+        if content[pos + old.len()..].contains(old) {
+            return None;
+        }
+        let mut out = String::with_capacity(content.len() + new.len());
+        out.push_str(&content[..pos]);
+        out.push_str(new);
+        out.push_str(&content[pos + old.len()..]);
+        return Some(out);
     }
 
     let old_lines: Vec<&str> = old.lines().map(|l| l.trim()).filter(|l| !l.is_empty()).collect();
@@ -379,7 +426,11 @@ fn edit_file(args: Value, allow_outside: bool) -> Result<ToolResult> {
         .with_context(|| format!("Gagal membaca {}", p.display()))?;
 
     let updated = replace_fuzzy(&content, old_str, new_str).ok_or_else(|| {
-        anyhow::anyhow!("Tidak dapat menemukan teks lama dalam {}", p.display())
+        anyhow::anyhow!(
+            "Teks lama tidak ditemukan, atau muncul lebih dari sekali, di {}. \
+             Tambahkan konteks agar tepat satu tempat.",
+            p.display()
+        )
     })?;
 
     let previous = content.clone();
@@ -426,7 +477,7 @@ fn grep_files(args: Value, allow_outside: bool) -> Result<ToolResult> {
     let mut results: Vec<String> = Vec::new();
 
     // Telusuri rekursif, lewati direktori berat yang tidak berguna untuk pencarian kode.
-    const SKIP_DIRS: [&str; 6] = [".git", "target", "node_modules", ".harness", "dist", "build"];
+    const SKIP_DIRS: [&str; 7] = [".git", "target", "node_modules", ".harness", "dist", "build", ".legus"];
     const MAX_DEPTH: usize = 12;
     const MAX_RESULTS: usize = 200;
 
@@ -578,11 +629,15 @@ pub fn shell_command() -> (&'static str, &'static str) {
     }
 }
 
-/// Proses latar yang masih hidup: pid -> berkas log.
-fn bg_processes() -> &'static std::sync::Mutex<std::collections::HashMap<u32, std::path::PathBuf>> {
-    static MAP: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<u32, std::path::PathBuf>>,
-    > = std::sync::OnceLock::new();
+/// Proses latar yang pernah dijalankan: pid -> (berkas log, proses).
+struct BgProc {
+    log: std::path::PathBuf,
+    child: std::process::Child,
+}
+
+fn bg_processes() -> &'static std::sync::Mutex<std::collections::HashMap<u32, BgProc>> {
+    static MAP: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u32, BgProc>>> =
+        std::sync::OnceLock::new();
     MAP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
@@ -593,7 +648,10 @@ fn run_bash_background(command: &str) -> Result<ToolResult> {
 
     let dir = std::path::PathBuf::from(".legus");
     std::fs::create_dir_all(&dir)?;
-    let log = dir.join(format!("bg-{}.log", std::process::id()));
+    static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    // Satu berkas log per perintah, agar output perintah lain tidak menimpanya.
+    let log = dir.join(format!("bg-{}-{}.log", std::process::id(), seq));
     let file = std::fs::File::create(&log)?;
     let file_err = file.try_clone()?;
 
@@ -607,10 +665,8 @@ fn run_bash_background(command: &str) -> Result<ToolResult> {
         .map_err(|e| anyhow::anyhow!("Gagal menjalankan perintah latar: {e}"))?;
 
     let pid = child.id();
-    // Proses sengaja tidak ditunggu; dilepas agar app tetap bisa jalan.
-    std::mem::forget(child);
     if let Ok(mut map) = bg_processes().lock() {
-        map.insert(pid, log.clone());
+        map.insert(pid, BgProc { log, child });
     }
 
     Ok(ToolResult {
@@ -628,31 +684,50 @@ fn background_logs(args: Value, _allow_outside: bool) -> Result<ToolResult> {
         .and_then(|v| v.as_u64())
         .ok_or_else(|| anyhow::anyhow!("'pid' diperlukan untuk tool logs"))? as u32;
 
-    let log = bg_processes()
-        .lock()
-        .ok()
-        .and_then(|m| m.get(&pid).cloned())
-        .ok_or_else(|| anyhow::anyhow!("Proses latar {pid} tidak dikenal"))?;
+    let (status, log) = {
+        let mut map = bg_processes()
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Daftar proses latar rusak"))?;
+        let proc = map
+            .get_mut(&pid)
+            .ok_or_else(|| anyhow::anyhow!("Proses latar {pid} tidak dikenal"))?;
+        let status = match proc.child.try_wait() {
+            Ok(Some(s)) => match s.code() {
+                Some(code) => format!("selesai (kode {code})"),
+                None => "selesai (dihentikan sinyal)".to_string(),
+            },
+            Ok(None) => "masih berjalan".to_string(),
+            Err(e) => format!("status tidak diketahui: {e}"),
+        };
+        (status, proc.log.clone())
+    };
 
     let text = std::fs::read_to_string(&log).unwrap_or_default();
     let lines: Vec<&str> = text.lines().collect();
     let tail: Vec<&str> = lines.iter().rev().take(100).rev().copied().collect();
 
-    let alive = std::path::Path::new(&format!("/proc/{pid}")).exists();
-    let mut out = format!(
-        "status: {}\n",
-        if alive { "masih berjalan" } else { "selesai" }
-    );
-    out.push_str(&tail.join("\n"));
+    let mut out = format!("status: {status}\n");
+    if tail.is_empty() {
+        out.push_str("(belum ada output)");
+    } else {
+        out.push_str(&tail.join("\n"));
+    }
 
     Ok(ToolResult {
         success: true,
-        output: if tail.is_empty() {
-            "(belum ada output)".to_string()
-        } else {
-            out
-        },
+        output: out,
     })
+}
+
+/// Batas panjang output yang dikembalikan ke model.
+const BASH_MAX_OUTPUT: usize = 20_000;
+
+/// Dinyalakan saat pengguna membatalkan agen agar perintah shell ikut berhenti.
+static CANCEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Hentikan perintah shell yang sedang berjalan (dipanggil TUI saat esc/keluar).
+pub fn cancel_running() {
+    CANCEL.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// Jalankan perintah shell. Pemeriksaan izin dilakukan di runtime sebelum
@@ -672,11 +747,6 @@ fn run_bash(args: Value, _allow_outside: bool) -> Result<ToolResult> {
         }
     }
 
-    /// Batas waktu satu perintah shell.
-    const BASH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
-    /// Batas panjang output yang dikembalikan ke model.
-    const BASH_MAX_OUTPUT: usize = 20_000;
-
     if args
         .get("background")
         .and_then(|v| v.as_bool())
@@ -684,6 +754,12 @@ fn run_bash(args: Value, _allow_outside: bool) -> Result<ToolResult> {
     {
         return run_bash_background(command);
     }
+
+    /// Batas waktu satu perintah shell.
+    const BASH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+    // Permintaan baru mulai dengan tanda batal bersih.
+    CANCEL.store(false, std::sync::atomic::Ordering::SeqCst);
 
     let (shell, flag) = shell_command();
     let mut child = std::process::Command::new(shell)
@@ -694,10 +770,42 @@ fn run_bash(args: Value, _allow_outside: bool) -> Result<ToolResult> {
         .spawn()
         .map_err(|e| anyhow::anyhow!("Gagal menjalankan perintah: {e}"))?;
 
-    // Tanpa batas waktu, perintah seperti `yes` membuat agent menggantung.
+    // Baca kedua pipe selama perintah berjalan. Tanpa ini, output melebihi
+    // kapasitas pipe (~64 KB) membuat child berhenti menulis dan terlihat hang.
+    fn drain<R: std::io::Read + Send + 'static>(src: R) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut src = src;
+            let mut keep: Vec<u8> = Vec::new();
+            let mut chunk = [0u8; 8192];
+            loop {
+                match src.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        // Sisanya tetap dibaca agar child tidak tersendat.
+                        if keep.len() < BASH_MAX_OUTPUT {
+                            let want = (BASH_MAX_OUTPUT - keep.len()).min(n);
+                            keep.extend_from_slice(&chunk[..want]);
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            keep
+        })
+    }
+    let h_out = child.stdout.take().map(|s| drain(s));
+    let h_err = child.stderr.take().map(|s| drain(s));
+
     let deadline = std::time::Instant::now() + BASH_TIMEOUT;
     let mut timed_out = false;
+    let mut cancelled = false;
     loop {
+        if CANCEL.load(std::sync::atomic::Ordering::SeqCst) {
+            let _ = child.kill();
+            cancelled = true;
+            break;
+        }
         match child.try_wait() {
             Ok(Some(_)) => break,
             Ok(None) => {}
@@ -711,12 +819,14 @@ fn run_bash(args: Value, _allow_outside: bool) -> Result<ToolResult> {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
 
-    let output = child
-        .wait_with_output()
-        .map_err(|e| anyhow::anyhow!("Gagal membaca output perintah: {e}"))?;
+    let status = child
+        .wait()
+        .map_err(|e| anyhow::anyhow!("Gagal menunggu perintah: {e}"))?;
+    let stdout_bytes = h_out.map(|h| h.join().unwrap_or_default()).unwrap_or_default();
+    let stderr_bytes = h_err.map(|h| h.join().unwrap_or_default()).unwrap_or_default();
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
+    let stderr = String::from_utf8_lossy(&stderr_bytes);
     let mut out = String::new();
     if !stdout.trim().is_empty() {
         out.push_str(stdout.trim_end());
@@ -731,13 +841,16 @@ fn run_bash(args: Value, _allow_outside: bool) -> Result<ToolResult> {
     if timed_out {
         out.push_str("\n--- DIHENTIKAN: melewati batas 60 detik ---");
     }
+    if cancelled {
+        out.push_str("\n--- DIBATALKAN ---");
+    }
     if out.chars().count() > BASH_MAX_OUTPUT {
         let cut: String = out.chars().take(BASH_MAX_OUTPUT).collect();
         out = format!("{cut}\n--- output dipotong di 20.000 karakter ---");
     }
 
     Ok(ToolResult {
-        success: output.status.success() && !timed_out,
+        success: status.success() && !timed_out && !cancelled,
         output: if out.is_empty() { "(tidak ada output)".to_string() } else { out },
     })
 }
@@ -745,7 +858,14 @@ fn run_bash(args: Value, _allow_outside: bool) -> Result<ToolResult> {
 /// Direktori yang dilewati saat glob maupun grep.
 /// Dibandingkan setelah pemisah path diseragamkan, agar berlaku di Windows juga.
 fn is_skipped_path(path: &str) -> bool {
-    const SKIP: [&str; 5] = ["/.git/", "/target/", "/node_modules/", "/.harness/", "/dist/"];
+    const SKIP: [&str; 6] = [
+        "/.git/",
+        "/target/",
+        "/node_modules/",
+        "/.harness/",
+        "/dist/",
+        "/.legus/",
+    ];
     let normalized = format!("/{}", path.replace('\\', "/"));
     SKIP.iter().any(|k| normalized.contains(k))
 }
@@ -1311,5 +1431,27 @@ mod tests {
     fn test_validate_path_allows_current_dir() {
         let result = validate_path(".", false);
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_read_file_caps_large_file() {
+        let path = "legus_test_big.txt";
+        std::fs::write(path, "x".repeat(1024 * 1024 + 100)).unwrap();
+        let r = read_file(serde_json::json!({"path": path}), false).unwrap();
+        assert!(r.output.len() <= 1024 * 1024 + 200, "isi harus dipotong");
+        assert!(r.output.contains("lebih dari 1 MB"));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn test_edit_rejects_ambiguous_match() {
+        let path = "legus_test_ambig.txt";
+        std::fs::write(path, "a\nb\na\nb\n").unwrap();
+        let r = edit_file(
+            serde_json::json!({"path": path, "old_string": "a\nb", "new_string": "c"}),
+            false,
+        );
+        assert!(r.is_err(), "dua kemunculan harus ditolak");
+        let _ = std::fs::remove_file(path);
     }
 }
