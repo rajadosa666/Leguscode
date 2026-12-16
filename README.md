@@ -89,7 +89,11 @@ Buat `legus.json` di direktori kerja:
   },
   "mcp": {
     "servers": {
-      "fs": { "command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "."] }
+      "fs": { "command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "."] },
+      "remote": {
+        "url": "https://contoh.example/mcp",
+        "headers": { "Authorization": "Bearer token" }
+      }
     }
   }
 }
@@ -97,9 +101,13 @@ Buat `legus.json` di direktori kerja:
 
 Field `type` wajib: `OpenAICompatible` atau `Anthropic`.
 `timeout_secs`, `max_iterations`, `max_context_tokens`, `compact_at_percent`,
-`lsp`, dan `mcp` opsional. Tool MCP muncul sebagai `mcp__<server>__<tool>` dan
-hanya ditawarkan di mode build; pemakaian pertama tiap server meminta izin
-(kecuali preset `hurricane`). Isi `lsp` hanya bila server bahasanya terpasang; tanpa itu
+`lsp`, dan `mcp` opsional. Server MCP bisa berupa proses stdio (`command`,
+`args`, `env`) atau endpoint HTTP (`url`, `headers`). Tool MCP muncul sebagai
+`mcp__<server>__<tool>` dan hanya ditawarkan di mode build; pemakaian pertama
+tiap server meminta izin (kecuali preset `hurricane`). Bila server mengiklankan
+resources atau prompts, tersedia pula `mcp__<server>__list_resources`,
+`__read_resource`, `__list_prompts`, `__get_prompt`. Pagination `nextCursor`
+diikuti otomatis dan notifikasi `list_changed` memicu muat ulang daftar tool. Isi `lsp` hanya bila server bahasanya terpasang; tanpa itu
 tool LSP menjawab bahwa server belum diatur. Riwayat diringkas otomatis saat pemakaian melewati
 `compact_at_percent` (bawaan 80) dari `max_context_tokens` (bawaan 100000).
 

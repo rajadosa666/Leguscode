@@ -58,14 +58,22 @@ pub fn language_for_path(path: &str) -> Option<&'static str> {
     }
 }
 
-/// Satu server MCP (stdio).
+/// Satu server MCP: stdio (command) atau HTTP (url).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpServerConfig {
-    pub command: String,
+    /// Perintah untuk transport stdio.
+    #[serde(default)]
+    pub command: Option<String>,
     #[serde(default)]
     pub args: Vec<String>,
     #[serde(default)]
     pub env: HashMap<String, String>,
+    /// URL endpoint Streamable HTTP; bila diisi, command diabaikan.
+    #[serde(default)]
+    pub url: Option<String>,
+    /// Header HTTP tambahan (mis. Authorization).
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
 }
 
 /// Muat daftar server MCP dari `legus.json` bagian `mcp.servers`.

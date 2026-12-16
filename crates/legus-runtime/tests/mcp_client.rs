@@ -12,9 +12,11 @@ use std::path::PathBuf;
 fn fake_server() -> McpServerConfig {
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fake_mcp.py");
     McpServerConfig {
-        command: "python3".to_string(),
+        command: Some("python3".to_string()),
         args: vec![script.to_string_lossy().to_string()],
         env: HashMap::new(),
+        url: None,
+        headers: HashMap::new(),
     }
 }
 
@@ -107,4 +109,46 @@ async fn test_mcp_tool_through_agent_loop() {
     .unwrap();
 
     assert_eq!(text, "dari mcp");
+}
+
+fn full_server() -> McpServerConfig {
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fake_mcp_full.py");
+    McpServerConfig {
+        command: Some("python3".to_string()),
+        args: vec![script.to_string_lossy().to_string()],
+        env: HashMap::new(),
+        url: None,
+        headers: HashMap::new(),
+    }
+}
+
+#[tokio::test]
+async fn test_mcp_pagination_resources_prompts() {
+    let mut client = McpClient::start("full", &full_server()).await.unwrap();
+
+    // Dua halaman tools digabung.
+    let names: Vec<String> = client.tools().iter().map(|t| t.name.clone()).collect();
+    assert_eq!(names, vec!["echo".to_string(), "ping".to_string()]);
+
+    assert!(client.supports_resources());
+    assert!(client.supports_prompts());
+
+    let list = client.resources_list().await.unwrap();
+    assert!(list.contains("mem://a"), "daftar: {list}");
+    let content = client.resource_read("mem://a").await.unwrap();
+    assert_eq!(content, "isi mem://a");
+
+    let prompts = client.prompts_list().await.unwrap();
+    assert!(prompts.contains("ringkas"), "prompts: {prompts}");
+    let got = client.prompt_get("ringkas", json!({"text": "halo"})).await.unwrap();
+    assert!(got.contains("Ringkas: halo"), "prompt: {got}");
+
+    // tools/call memicu notifikasi list_changed sebelum hasilnya.
+    let out = client.call("echo", json!({"message": "hai"})).await.unwrap();
+    assert_eq!(out, "hai");
+    assert!(client.dirty(), "notifikasi list_changed harus tercatat");
+    client.clear_dirty();
+    client.refresh_tools().await.unwrap();
+    let names: Vec<String> = client.tools().iter().map(|t| t.name.clone()).collect();
+    assert!(names.contains(&"extra".to_string()), "tools setelah refresh: {names:?}");
 }

@@ -227,6 +227,75 @@ async fn run_lsp_tool(
     }
 }
 
+/// Jenis panggilan MCP di balik satu nama tool `mcp__<server>__<x>`.
+#[derive(Clone)]
+enum McpKind {
+    Tool(String),
+    ResourcesList,
+    ResourceRead,
+    PromptsList,
+    PromptGet,
+}
+
+/// Susun tool yang ditawarkan untuk satu server MCP: tool asli server, plus
+/// tool sintetis untuk resources dan prompts bila server mengiklankannya.
+fn mcp_tool_specs(server: &str, client: &mcp::McpClient) -> Vec<(String, McpKind, Tool)> {
+    let mk = |name: String, description: &str, parameters: serde_json::Value| Tool {
+        r#type: "function".to_string(),
+        function: ToolFunction {
+            name,
+            description: description.to_string(),
+            parameters,
+        },
+    };
+    let mut out = Vec::new();
+    for t in client.tools() {
+        let full = format!("mcp__{server}__{}", t.name);
+        out.push((
+            full.clone(),
+            McpKind::Tool(t.name.clone()),
+            mk(full, &t.description, t.parameters.clone()),
+        ));
+    }
+    if client.supports_resources() {
+        let n = format!("mcp__{server}__list_resources");
+        out.push((
+            n.clone(),
+            McpKind::ResourcesList,
+            mk(n, "Daftar resource yang disediakan server MCP", serde_json::json!({"type":"object","properties":{}})),
+        ));
+        let n = format!("mcp__{server}__read_resource");
+        out.push((
+            n.clone(),
+            McpKind::ResourceRead,
+            mk(
+                n,
+                "Baca isi satu resource MCP berdasarkan uri",
+                serde_json::json!({"type":"object","properties":{"uri":{"type":"string"}},"required":["uri"]}),
+            ),
+        ));
+    }
+    if client.supports_prompts() {
+        let n = format!("mcp__{server}__list_prompts");
+        out.push((
+            n.clone(),
+            McpKind::PromptsList,
+            mk(n, "Daftar prompt yang disediakan server MCP", serde_json::json!({"type":"object","properties":{}})),
+        ));
+        let n = format!("mcp__{server}__get_prompt");
+        out.push((
+            n.clone(),
+            McpKind::PromptGet,
+            mk(
+                n,
+                "Ambil satu prompt MCP beserta hasil ekspansinya",
+                serde_json::json!({"type":"object","properties":{"name":{"type":"string"},"arguments":{"type":"object"}},"required":["name"]}),
+            ),
+        ));
+    }
+    out
+}
+
 /// Eksekusi agent loop dengan streaming events via channel.
 ///
 /// `perms` menentukan kapan perlu konfirmasi dan apakah tool berkas boleh
@@ -293,23 +362,15 @@ jangan menjalankan perintah shell. Rancang langkah lalu jelaskan rencananya.",
     // menggagalkan yang lain.
     let mut mcp_clients: std::collections::HashMap<String, mcp::McpClient> =
         std::collections::HashMap::new();
-    let mut mcp_owner: std::collections::HashMap<String, String> =
+    let mut mcp_owner: std::collections::HashMap<String, (String, McpKind)> =
         std::collections::HashMap::new();
     let mut mcp_tools: Vec<Tool> = Vec::new();
     for (server, cfg) in mcp_servers {
         match mcp::McpClient::start(server, cfg).await {
             Ok(client) => {
-                for t in client.tools() {
-                    let full = format!("mcp__{server}__{}", t.name);
-                    mcp_owner.insert(full.clone(), server.clone());
-                    mcp_tools.push(Tool {
-                        r#type: "function".to_string(),
-                        function: ToolFunction {
-                            name: full,
-                            description: t.description.clone(),
-                            parameters: t.parameters.clone(),
-                        },
-                    });
+                for (name, kind, tool) in mcp_tool_specs(server, &client) {
+                    mcp_owner.insert(name, (server.clone(), kind));
+                    mcp_tools.push(tool);
                 }
                 mcp_clients.insert(server.clone(), client);
             }
@@ -320,6 +381,7 @@ jangan menjalankan perintah shell. Rancang langkah lalu jelaskan rencananya.",
             }
         }
     }
+    let base_tools = tools.clone();
     let provider_label = provider.name().to_string();
     let mut total_usage = Usage::default();
 
@@ -528,7 +590,7 @@ jangan menjalankan perintah shell. Rancang langkah lalu jelaskan rencananya.",
                 }
 
                 // Tool MCP dijalankan runtime karena butuh proses server.
-                if let Some(server) = mcp_owner.get(&tool_call.name).cloned() {
+                if let Some((server, kind)) = mcp_owner.get(&tool_call.name).cloned() {
                     let mut allowed = mcp_approved.contains(&server) || !perms.asks_shell();
                     if !allowed {
                         if let Some(ref tx) = tx {
@@ -545,14 +607,52 @@ jangan menjalankan perintah shell. Rancang langkah lalu jelaskan rencananya.",
                     }
 
                     let out = if allowed {
-                        let prefix = format!("mcp__{server}__");
-                        let inner = tool_call.name.trim_start_matches(&prefix).to_string();
-                        match mcp_clients.get_mut(&server) {
-                            Some(c) => match c.call(&inner, tool_call.arguments.clone()).await {
-                                Ok(text) => text,
-                                Err(e) => format!("MCP error: {e}"),
+                        let args = tool_call.arguments.clone();
+                        let result = match mcp_clients.get_mut(&server) {
+                            Some(c) => match kind {
+                                McpKind::Tool(name) => c.call(&name, args.clone()).await,
+                                McpKind::ResourcesList => c.resources_list().await,
+                                McpKind::ResourceRead => match args.get("uri").and_then(|v| v.as_str()) {
+                                    Some(uri) => c.resource_read(uri).await,
+                                    None => Err(anyhow::anyhow!("'uri' diperlukan")),
+                                },
+                                McpKind::PromptsList => c.prompts_list().await,
+                                McpKind::PromptGet => match args.get("name").and_then(|v| v.as_str()) {
+                                    Some(name) => {
+                                        let a = args.get("arguments").cloned().unwrap_or(serde_json::json!({}));
+                                        c.prompt_get(name, a).await
+                                    }
+                                    None => Err(anyhow::anyhow!("'name' diperlukan")),
+                                },
                             },
-                            None => format!("Server MCP {server} tidak tersedia"),
+                            None => Err(anyhow::anyhow!("Server MCP {server} tidak tersedia")),
+                        };
+
+                        // Server bisa mengirim notifications/*/list_changed selama
+                        // permintaan; ambil ulang daftar tool bila ditandai.
+                        if let Some(c) = mcp_clients.get_mut(&server) {
+                            if c.dirty() {
+                                c.clear_dirty();
+                                if c.refresh_tools().await.is_ok() {
+                                    mcp_owner.clear();
+                                    mcp_tools.clear();
+                                    for (srv, cl) in &mcp_clients {
+                                        for (name, kind, tool) in mcp_tool_specs(srv, cl) {
+                                            mcp_owner.insert(name, (srv.clone(), kind));
+                                            mcp_tools.push(tool);
+                                        }
+                                    }
+                                    tools = base_tools.clone();
+                                    if mode == AgentMode::Build {
+                                        tools.extend(mcp_tools.clone());
+                                    }
+                                }
+                            }
+                        }
+
+                        match result {
+                            Ok(text) => text,
+                            Err(e) => format!("MCP error: {e}"),
                         }
                     } else {
                         "Ditolak pengguna.".to_string()
