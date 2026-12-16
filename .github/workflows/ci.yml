@@ -1,6 +1,5 @@
-name: CI Windows
+name: CI
 
-# Fokus Windows dulu; Linux dan macOS menyusul.
 on:
   push:
     branches: [main]
@@ -31,3 +30,48 @@ jobs:
 
       - name: Cek binary bisa dipanggil
         run: ./target/x86_64-pc-windows-msvc/release/legus.exe --help
+
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Pasang toolchain Rust + target musl
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: linux
+
+      - name: Pasang musl-tools
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - name: Build release
+        run: cargo build --release
+
+      - name: Jalankan test
+        run: cargo test --release
+
+      - name: Cek binary bisa dipanggil
+        run: ./target/release/legus --help
+
+      # Binary musl ditautkan statis, jadi tidak bergantung versi glibc:
+      # satu berkas jalan di distro apa pun dengan kernel cukup baru.
+      - name: Build statis musl
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+        run: cargo build --release --target x86_64-unknown-linux-musl
+
+      - name: Pastikan binary statis
+        run: |
+          file target/x86_64-unknown-linux-musl/release/legus
+          if ldd target/x86_64-unknown-linux-musl/release/legus >/dev/null 2>&1; then
+            echo "GAGAL: binary masih dinamis"
+            ldd target/x86_64-unknown-linux-musl/release/legus
+            exit 1
+          fi
+          echo "statis: tanpa dependensi dinamis"
+          ./target/x86_64-unknown-linux-musl/release/legus --help
