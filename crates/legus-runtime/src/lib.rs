@@ -1,4 +1,5 @@
 pub mod lsp;
+pub mod mcp;
 
 use anyhow::{Context, Result};
 use legus_config::AppConfig;
@@ -241,6 +242,7 @@ pub async fn run_agent(
     tx: Option<mpsc::UnboundedSender<UiEvent>>,
     perms: PermissionMode,
     mode: AgentMode,
+    mcp_servers: &std::collections::HashMap<String, legus_config::McpServerConfig>,
     depth: usize,
 ) -> Result<(String, Vec<Message>, Usage)> {
     let provider = provider_name
@@ -261,7 +263,7 @@ jangan menjalankan perintah shell. Rancang langkah lalu jelaskan rencananya.",
     }
     all_messages.push(Message::user(&expand_mentions(prompt)));
 
-    let tools: Vec<Tool> = tool_registry
+    let mut tools: Vec<Tool> = tool_registry
         .list()
         .into_iter()
         // Subagent tidak boleh memanggil subagent lain.
@@ -286,8 +288,47 @@ jangan menjalankan perintah shell. Rancang langkah lalu jelaskan rencananya.",
     let max_iterations = config.max_iterations();
     let mut lsp_clients: std::collections::HashMap<String, lsp::LspClient> =
         std::collections::HashMap::new();
+
+    // Server MCP dijalankan sekali per permintaan; satu server gagal tidak
+    // menggagalkan yang lain.
+    let mut mcp_clients: std::collections::HashMap<String, mcp::McpClient> =
+        std::collections::HashMap::new();
+    let mut mcp_owner: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    let mut mcp_tools: Vec<Tool> = Vec::new();
+    for (server, cfg) in mcp_servers {
+        match mcp::McpClient::start(server, cfg).await {
+            Ok(client) => {
+                for t in client.tools() {
+                    let full = format!("mcp__{server}__{}", t.name);
+                    mcp_owner.insert(full.clone(), server.clone());
+                    mcp_tools.push(Tool {
+                        r#type: "function".to_string(),
+                        function: ToolFunction {
+                            name: full,
+                            description: t.description.clone(),
+                            parameters: t.parameters.clone(),
+                        },
+                    });
+                }
+                mcp_clients.insert(server.clone(), client);
+            }
+            Err(e) => {
+                if let Some(ref tx) = tx {
+                    let _ = tx.send(UiEvent::Status(format!("MCP {server} gagal: {e}")));
+                }
+            }
+        }
+    }
     let provider_label = provider.name().to_string();
     let mut total_usage = Usage::default();
+
+    let mut mcp_approved: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    // Tool MCP tidak ditawarkan di mode plan: isinya di luar kendali kita.
+    if mode == AgentMode::Build {
+        tools.extend(mcp_tools.clone());
+    }
 
     for _ in 0..max_iterations {
         if let Some(ref tx) = tx {
@@ -408,6 +449,7 @@ jangan menjalankan perintah shell. Rancang langkah lalu jelaskan rencananya.",
                         let _ = tx.send(UiEvent::Status(format!("subagent: {description}")));
                     }
 
+                    let no_mcp = std::collections::HashMap::new();
                     let nested = Box::pin(run_agent(
                         sub_prompt,
                         Some(provider.name()),
@@ -418,6 +460,7 @@ jangan menjalankan perintah shell. Rancang langkah lalu jelaskan rencananya.",
                         None,
                         PermissionMode::Breeze,
                         AgentMode::Plan,
+                        &no_mcp,
                         depth + 1,
                     ))
                     .await;
@@ -471,6 +514,50 @@ jangan menjalankan perintah shell. Rancang langkah lalu jelaskan rencananya.",
                         Ok(text) => text,
                         Err(e) => format!("LSP: {e}"),
                     };
+                    all_messages.push(Message::tool(&tool_call.id, &out));
+                    if let Some(ref tx) = tx {
+                        let _ = tx.send(UiEvent::AssistantText(format!(
+                            "\n[Tool: {}]\n{}\n",
+                            tool_call.name,
+                            ringkas(&out, 400)
+                        )));
+                    } else {
+                        eprintln!("[Tool: {}]\n{}\n", tool_call.name, ringkas(&out, 400));
+                    }
+                    continue;
+                }
+
+                // Tool MCP dijalankan runtime karena butuh proses server.
+                if let Some(server) = mcp_owner.get(&tool_call.name).cloned() {
+                    let mut allowed = mcp_approved.contains(&server) || !perms.asks_shell();
+                    if !allowed {
+                        if let Some(ref tx) = tx {
+                            let (otx, orx) = tokio::sync::oneshot::channel();
+                            let _ = tx.send(UiEvent::Permission {
+                                command: format!("MCP {server}: {}", tool_call.name),
+                                reply: otx,
+                            });
+                            if orx.await.unwrap_or(false) {
+                                mcp_approved.insert(server.clone());
+                                allowed = true;
+                            }
+                        }
+                    }
+
+                    let out = if allowed {
+                        let prefix = format!("mcp__{server}__");
+                        let inner = tool_call.name.trim_start_matches(&prefix).to_string();
+                        match mcp_clients.get_mut(&server) {
+                            Some(c) => match c.call(&inner, tool_call.arguments.clone()).await {
+                                Ok(text) => text,
+                                Err(e) => format!("MCP error: {e}"),
+                            },
+                            None => format!("Server MCP {server} tidak tersedia"),
+                        }
+                    } else {
+                        "Ditolak pengguna.".to_string()
+                    };
+
                     all_messages.push(Message::tool(&tool_call.id, &out));
                     if let Some(ref tx) = tx {
                         let _ = tx.send(UiEvent::AssistantText(format!(
@@ -789,6 +876,7 @@ mod tests {
             None,
             PermissionMode::Breeze,
             AgentMode::Build,
+            &std::collections::HashMap::new(),
             0,
         )
         .await
@@ -1044,6 +1132,7 @@ mod tests {
             None,
             PermissionMode::Breeze,
             AgentMode::Build,
+            &std::collections::HashMap::new(),
             0,
         )
         .await
@@ -1077,6 +1166,7 @@ mod tests {
             None,
             PermissionMode::Breeze,
             AgentMode::Build,
+            &std::collections::HashMap::new(),
             0,
         )
         .await
@@ -1139,6 +1229,7 @@ mod tests {
             None,
             PermissionMode::Breeze,
             AgentMode::Plan,
+            &std::collections::HashMap::new(),
             0,
         )
         .await
@@ -1168,6 +1259,7 @@ mod tests {
             None,
             PermissionMode::Breeze,
             AgentMode::Build,
+            &std::collections::HashMap::new(),
             0,
         )
         .await
@@ -1198,6 +1290,7 @@ mod tests {
             None,
             PermissionMode::Hurricane,
             AgentMode::Build,
+            &std::collections::HashMap::new(),
             0,
         )
         .await
@@ -1252,6 +1345,7 @@ mod tests {
             None,
             PermissionMode::Breeze,
             AgentMode::Build,
+            &std::collections::HashMap::new(),
             0,
         )
             .await

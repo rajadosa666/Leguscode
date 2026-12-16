@@ -58,6 +58,42 @@ pub fn language_for_path(path: &str) -> Option<&'static str> {
     }
 }
 
+/// Satu server MCP (stdio).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpServerConfig {
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: HashMap<String, String>,
+}
+
+/// Muat daftar server MCP dari `legus.json` bagian `mcp.servers`.
+///
+/// Dibaca terpisah supaya struct AppConfig tidak perlu diubah (dan tidak
+/// memaksa setiap literal di pengujian ikut berubah).
+pub fn load_mcp_servers() -> Result<HashMap<String, McpServerConfig>> {
+    #[derive(Deserialize)]
+    struct Wrapper {
+        #[serde(default)]
+        servers: HashMap<String, McpServerConfig>,
+    }
+    #[derive(Deserialize)]
+    struct Root {
+        mcp: Option<Wrapper>,
+    }
+
+    let path = PathBuf::from(CONFIG_FILE);
+    if !path.exists() {
+        return Ok(HashMap::new());
+    }
+    let text = std::fs::read_to_string(&path)
+        .with_context(|| format!("Gagal membaca {path:?}"))?;
+    let root: Root = serde_json::from_str(&text)
+        .with_context(|| format!("Gagal menguraikan {path:?}"))?;
+    Ok(root.mcp.map(|m| m.servers).unwrap_or_default())
+}
+
 /// Konfigurasi keseluruhan Legus, dibaca dari berkas JSON dan/atau environment variable.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {

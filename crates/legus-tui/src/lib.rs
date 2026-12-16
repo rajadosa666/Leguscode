@@ -2418,6 +2418,7 @@ fn send_prompt(
     let provider = app.provider.clone();
     let mode = app.mode;
     let perms = app.perms;
+    let mcp_servers = legus_config::load_mcp_servers().unwrap_or_default();
 
     app.task = Some(tokio::spawn(async move {
         match run_agent(
@@ -2430,6 +2431,7 @@ fn send_prompt(
             Some(tx2.clone()),
             perms,
             mode,
+            &mcp_servers,
             0,
         )
         .await
