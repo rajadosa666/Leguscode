@@ -325,7 +325,15 @@ jangan menjalankan perintah shell. Rancang langkah lalu jelaskan rencananya.",
             }
 
             // Cadangan bila ringkasan gagal: potong jumlah pesan seperti dulu.
-            if estimate_tokens(&all_messages) > budget && all_messages.len() > MAX_MESSAGES {
+            // Tetapi jangan potong bila sudah ada ringkasan, karena pesan itu
+            // berada di awal dan akan ikut terbuang.
+            let has_summary = all_messages
+                .iter()
+                .any(|m| m.content.starts_with("[Ringkasan percakapan sebelumnya]"));
+            if !has_summary
+                && estimate_tokens(&all_messages) > budget
+                && all_messages.len() > MAX_MESSAGES
+            {
                 let system_messages: Vec<Message> = all_messages
                     .iter()
                     .filter(|m| m.role == "system")

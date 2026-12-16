@@ -2060,6 +2060,11 @@ fn handle_key(
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
 
     // Izin shell lebih dulu.
+    if !app.modals.is_empty() {
+        handle_modal(app, key, tx, config, registry, sessions);
+        return;
+    }
+
     if let Some((_, reply)) = app.pending_permission.pop_front() {
         let allow = matches!(key.code, KeyCode::Char('y') | KeyCode::Char('Y'));
         let _ = reply.send(allow);
@@ -2068,11 +2073,6 @@ fn handle_key(
     }
 
     // Popup mengambil alih seluruh tombol selama terbuka.
-    if !app.modals.is_empty() {
-        handle_modal(app, key, tx, config, registry, sessions);
-        return;
-    }
-
     match key.code {
         KeyCode::F(1) => app.modals.push(Modal::Help),
         KeyCode::Char('k') if ctrl => {
