@@ -372,10 +372,19 @@ impl OpenAICompatibleProvider {
 
                 if let Some(calls) = delta.get("tool_calls").and_then(|c| c.as_array()) {
                     for call in calls {
-                        let idx = call.get("index").and_then(|i| i.as_u64()).unwrap_or(0);
+                        // Sebagian provider mengirim chunk lanjutan tanpa
+                        // `index`; pakai entri terakhir agar tidak menggabung
+                        // semua pemanggilan ke satu slot.
+                        let idx = call
+                            .get("index")
+                            .and_then(|i| i.as_u64())
+                            .unwrap_or(tool_accs.len().saturating_sub(1) as u64);
                         let acc = tool_accs.entry(idx).or_default();
                         if let Some(id) = call.get("id").and_then(|x| x.as_str()) {
-                            acc.id = id.to_string();
+                            // Chunk lanjutan sering mengirim id kosong.
+                            if !id.is_empty() {
+                                acc.id = id.to_string();
+                            }
                         }
                         if let Some(f) = call.get("function") {
                             if let Some(n) = f.get("name").and_then(|x| x.as_str()) {
@@ -392,15 +401,17 @@ impl OpenAICompatibleProvider {
             }
         }
 
-        let tool_calls: Vec<ToolCall> = tool_accs
-            .into_values()
-            .filter(|a| !a.name.is_empty())
-            .map(|a| ToolCall {
+        let mut tool_calls: Vec<ToolCall> = Vec::new();
+        for a in tool_accs.into_values().filter(|a| !a.name.is_empty()) {
+            let arguments = serde_json::from_str::<Value>(&a.args).with_context(|| {
+                format!("argumen untuk tool '{}' tidak valid: {}", a.name, a.args)
+            })?;
+            tool_calls.push(ToolCall {
                 id: a.id,
                 name: a.name,
-                arguments: serde_json::from_str(&a.args).unwrap_or(Value::Null),
-            })
-            .collect();
+                arguments,
+            });
+        }
 
         Ok(Completion {
             text: if text.is_empty() { None } else { Some(text) },
@@ -432,11 +443,15 @@ impl OpenAICompatibleProvider {
         let tool_calls: Option<Vec<ToolCall>> = message
             .get("tool_calls")
             .and_then(|tc| tc.as_array())
-            .map(|arr| {
+            .map(|arr| -> Result<Vec<ToolCall>> {
                 arr.iter()
-                    .filter_map(|tc| serde_json::from_value::<ToolCall>(tc.clone()).ok())
+                    .map(|tc| {
+                        serde_json::from_value::<ToolCall>(tc.clone())
+                            .context("tool_call dari provider tidak valid")
+                    })
                     .collect()
             })
+            .transpose()?
             .filter(|v: &Vec<ToolCall>| !v.is_empty());
 
         let usage = value.get("usage").map(|u| Usage {
@@ -520,14 +535,43 @@ impl AnthropicProvider {
         for m in messages {
             match m.role.as_str() {
                 "system" => system_parts.push(m.content.clone()),
-                "tool" => out.push(serde_json::json!({
-                    "role": "user",
-                    "content": [{
+                "tool" => {
+                    let block = serde_json::json!({
                         "type": "tool_result",
                         "tool_use_id": m.tool_call_id.clone().unwrap_or_default(),
                         "content": m.content,
-                    }],
-                })),
+                    });
+                    // Anthropic menuntut semua hasil tool satu giliran berada
+                    // dalam satu pesan user, jadi gabungkan bila yang terakhir
+                    // juga kumpulan tool_result.
+                    let append = match out.last_mut() {
+                        Some(Value::Object(last)) => {
+                            let is_user = last.get("role").and_then(|r| r.as_str()) == Some("user");
+                            let only_results = last
+                                .get("content")
+                                .and_then(|c| c.as_array())
+                                .map(|blocks| {
+                                    blocks.iter().all(|b| {
+                                        b.get("type").and_then(|t| t.as_str()) == Some("tool_result")
+                                    })
+                                })
+                                .unwrap_or(false);
+                            if is_user && only_results {
+                                last["content"].as_array_mut().map(|a| a.push(block.clone()));
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        _ => false,
+                    };
+                    if !append {
+                        out.push(serde_json::json!({
+                            "role": "user",
+                            "content": [block],
+                        }));
+                    }
+                }
                 "assistant" => {
                     let mut blocks: Vec<Value> = Vec::new();
                     if !m.content.is_empty() {
@@ -714,7 +758,13 @@ pub async fn fetch_models(cfg: &ProviderConfig) -> Result<Vec<String>> {
         .context("Gagal membangun HTTP client")?;
     let mut req = client.get(&url);
     if let Some(key) = &cfg.api_key {
-        req = req.bearer_auth(key);
+        req = match cfg.r#type {
+            // Anthropic memakai x-api-key, bukan Bearer.
+            ProviderType::Anthropic => req
+                .header("x-api-key", key)
+                .header("anthropic-version", "2023-06-01"),
+            ProviderType::OpenAICompatible => req.bearer_auth(key),
+        };
     }
 
     let resp = tokio::time::timeout(cfg.timeout(), req.send())
@@ -725,7 +775,10 @@ pub async fn fetch_models(cfg: &ProviderConfig) -> Result<Vec<String>> {
     let status = resp.status();
     let text = resp.text().await.unwrap_or_default();
     if !status.is_success() {
-        return Err(anyhow::anyhow!("provider mengembalikan status {status}"));
+        return Err(anyhow::anyhow!(
+            "provider mengembalikan status {status}: {}",
+            text.trim()
+        ));
     }
 
     let value: Value = serde_json::from_str(&text).context("Respons bukan JSON")?;
@@ -760,14 +813,28 @@ impl ProviderRegistry {
     /// Bangun registry dari konfigurasi aplikasi.
     pub fn from_config(config: &legus_config::AppConfig) -> Result<Self> {
         let mut providers: Vec<Box<dyn Provider>> = Vec::new();
+        let mut problems: Vec<String> = Vec::new();
+
         for (name, cfg) in &config.providers {
-            let provider: Box<dyn Provider> = match cfg.r#type {
-                ProviderType::OpenAICompatible => {
-                    Box::new(OpenAICompatibleProvider::new(cfg, name)?)
+            let built: Result<Box<dyn Provider>> = match cfg.r#type {
+                ProviderType::OpenAICompatible => OpenAICompatibleProvider::new(cfg, name)
+                    .map(|p| Box::new(p) as Box<dyn Provider>),
+                ProviderType::Anthropic => {
+                    AnthropicProvider::new(cfg, name).map(|p| Box::new(p) as Box<dyn Provider>)
                 }
-                ProviderType::Anthropic => Box::new(AnthropicProvider::new(cfg, name)?),
             };
-            providers.push(provider);
+            match built {
+                // Satu entri rusak tidak boleh menggagalkan seluruh aplikasi.
+                Ok(p) => providers.push(p),
+                Err(e) => problems.push(format!("{name}: {e}")),
+            }
+        }
+
+        if providers.is_empty() && !problems.is_empty() {
+            return Err(anyhow::anyhow!(
+                "tidak ada provider yang bisa dipakai: {}",
+                problems.join("; ")
+            ));
         }
         Ok(Self {
             providers: std::sync::Arc::new(providers),
@@ -844,6 +911,81 @@ mod tests {
         assert!(sse_json("").is_none());
         let v = sse_json("data: {\"a\":1}").unwrap();
         assert_eq!(v["a"], 1);
+    }
+
+    #[test]
+    fn test_anthropic_merges_consecutive_tool_results() {
+        let cfg = ProviderConfig {
+            r#type: ProviderType::Anthropic,
+            base_url: None,
+            api_key: Some("k".to_string()),
+            model: "claude".to_string(),
+            timeout_secs: None,
+            price_in: None,
+            price_out: None,
+        };
+        let p = AnthropicProvider::new(&cfg, "anthropic").unwrap();
+        let msgs = vec![
+            Message::user("dua tool"),
+            Message::tool("c1", "hasil 1"),
+            Message::tool("c2", "hasil 2"),
+        ];
+        let (_sys, out) = p.build_messages(&msgs);
+        // user prompt + satu pesan berisi dua tool_result
+        assert_eq!(out.len(), 2, "tool_result harus digabung: {out:?}");
+        assert_eq!(out[1]["content"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn test_registry_skips_broken_provider() {
+        let mut providers = std::collections::HashMap::new();
+        providers.insert(
+            "rusak".to_string(),
+            ProviderConfig {
+                r#type: ProviderType::OpenAICompatible,
+                base_url: None, // tanpa base_url: tidak bisa dibuat
+                api_key: None,
+                model: "m".to_string(),
+                timeout_secs: None,
+                price_in: None,
+                price_out: None,
+            },
+        );
+        providers.insert(
+            "sehat".to_string(),
+            ProviderConfig {
+                r#type: ProviderType::OpenAICompatible,
+                base_url: Some("http://localhost:1/v1".to_string()),
+                api_key: None,
+                model: "m".to_string(),
+                timeout_secs: None,
+                price_in: None,
+                price_out: None,
+            },
+        );
+        let cfg = legus_config::AppConfig {
+            providers: providers.clone(),
+            default_provider: Some("sehat".to_string()),
+            max_iterations: None,
+            max_context_tokens: None,
+            compact_at_percent: None,
+            lsp: std::collections::HashMap::new(),
+        };
+        let registry = ProviderRegistry::from_config(&cfg).unwrap();
+        assert!(registry.get("sehat").is_some());
+        assert!(registry.get("rusak").is_none());
+
+        // Semua rusak: harus gagal dengan pesan.
+        providers.remove("sehat");
+        let cfg = legus_config::AppConfig {
+            providers,
+            default_provider: None,
+            max_iterations: None,
+            max_context_tokens: None,
+            compact_at_percent: None,
+            lsp: std::collections::HashMap::new(),
+        };
+        assert!(ProviderRegistry::from_config(&cfg).is_err());
     }
 
     #[test]
