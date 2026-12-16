@@ -22,6 +22,8 @@ CLI agent coding berbahasa Rust. Satu agent loop, banyak provider LLM.
 - Preset izin `breeze` (tanya semua), `gale` (bawaan: edit bebas, shell tanya),
   `hurricane` (tanpa tanya, path boleh keluar folder). CLI: `--permissions`.
 - Antrean prompt: Enter saat agen berjalan menyimpannya, dijalankan setelah selesai.
+- Proses latar: `bash` dengan `background: true` mengembalikan pid; output dibaca
+  lewat tool `logs`.
 - Konfirmasi izin sebelum write/edit/bash dari TUI, dengan panel `y/n`.
 - Sidebar sesi di kiri, `ctrl+b` membuka/menutup.
 - Pilihan warna aksen (biru, ungu, hijau, oranye, merah) dari pengaturan.

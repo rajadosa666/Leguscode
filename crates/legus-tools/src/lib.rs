@@ -578,6 +578,83 @@ pub fn shell_command() -> (&'static str, &'static str) {
     }
 }
 
+/// Proses latar yang masih hidup: pid -> berkas log.
+fn bg_processes() -> &'static std::sync::Mutex<std::collections::HashMap<u32, std::path::PathBuf>> {
+    static MAP: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<u32, std::path::PathBuf>>,
+    > = std::sync::OnceLock::new();
+    MAP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Jalankan perintah di latar, output ke berkas log, kembalikan pid.
+fn run_bash_background(command: &str) -> Result<ToolResult> {
+    use std::process::Stdio;
+    let (shell, flag) = shell_command();
+
+    let dir = std::path::PathBuf::from(".legus");
+    std::fs::create_dir_all(&dir)?;
+    let log = dir.join(format!("bg-{}.log", std::process::id()));
+    let file = std::fs::File::create(&log)?;
+    let file_err = file.try_clone()?;
+
+    let child = std::process::Command::new(shell)
+        .arg(flag)
+        .arg(command)
+        .stdout(Stdio::from(file))
+        .stderr(Stdio::from(file_err))
+        .stdin(Stdio::null())
+        .spawn()
+        .map_err(|e| anyhow::anyhow!("Gagal menjalankan perintah latar: {e}"))?;
+
+    let pid = child.id();
+    // Proses sengaja tidak ditunggu; dilepas agar app tetap bisa jalan.
+    std::mem::forget(child);
+    if let Ok(mut map) = bg_processes().lock() {
+        map.insert(pid, log.clone());
+    }
+
+    Ok(ToolResult {
+        success: true,
+        output: format!(
+            "Berjalan di latar: pid {pid}. Baca output dengan tool logs {{\"pid\": {pid}}}."
+        ),
+    })
+}
+
+/// Baca output proses latar terakhir.
+fn background_logs(args: Value, _allow_outside: bool) -> Result<ToolResult> {
+    let pid = args
+        .get("pid")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| anyhow::anyhow!("'pid' diperlukan untuk tool logs"))? as u32;
+
+    let log = bg_processes()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&pid).cloned())
+        .ok_or_else(|| anyhow::anyhow!("Proses latar {pid} tidak dikenal"))?;
+
+    let text = std::fs::read_to_string(&log).unwrap_or_default();
+    let lines: Vec<&str> = text.lines().collect();
+    let tail: Vec<&str> = lines.iter().rev().take(100).rev().copied().collect();
+
+    let alive = std::path::Path::new(&format!("/proc/{pid}")).exists();
+    let mut out = format!(
+        "status: {}\n",
+        if alive { "masih berjalan" } else { "selesai" }
+    );
+    out.push_str(&tail.join("\n"));
+
+    Ok(ToolResult {
+        success: true,
+        output: if tail.is_empty() {
+            "(belum ada output)".to_string()
+        } else {
+            out
+        },
+    })
+}
+
 /// Jalankan perintah shell. Pemeriksaan izin dilakukan di runtime sebelum
 /// fungsi ini dipanggil.
 fn run_bash(args: Value, _allow_outside: bool) -> Result<ToolResult> {
@@ -599,6 +676,14 @@ fn run_bash(args: Value, _allow_outside: bool) -> Result<ToolResult> {
     const BASH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
     /// Batas panjang output yang dikembalikan ke model.
     const BASH_MAX_OUTPUT: usize = 20_000;
+
+    if args
+        .get("background")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        return run_bash_background(command);
+    }
 
     let (shell, flag) = shell_command();
     let mut child = std::process::Command::new(shell)
@@ -835,7 +920,11 @@ pub fn default_tools() -> ToolRegistry {
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "command": { "type": "string", "description": "Perintah shell yang dijalankan" }
+                    "command": { "type": "string", "description": "Perintah shell yang dijalankan" },
+                    "background": {
+                        "type": "boolean",
+                        "description": "Jalankan di latar, output dibaca lewat tool logs"
+                    }
                 },
                 "required": ["command"]
             }),
@@ -908,12 +997,53 @@ pub fn default_tools() -> ToolRegistry {
         );
     }
 
+    registry.register(
+        ToolDef {
+            name: "logs".to_string(),
+            description: "Baca output proses latar yang dijalankan lewat bash background".to_string(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "pid": { "type": "integer", "description": "PID yang dikembalikan tool bash" }
+                },
+                "required": ["pid"]
+            }),
+        },
+        Box::new(background_logs),
+    );
+
     registry
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn test_background_bash_and_logs() {
+        let started = run_bash(
+            serde_json::json!({"command": "echo halo-bg; sleep 30", "background": true}),
+            false,
+        )
+        .unwrap();
+        assert!(started.output.contains("pid"), "output: {}", started.output);
+
+        let pid: u32 = started
+            .output
+            .split("pid ")
+            .nth(1)
+            .and_then(|s| s.split(['.', ',', ' ']).next())
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap();
+
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        let logs = background_logs(serde_json::json!({"pid": pid}), false).unwrap();
+        assert!(logs.output.contains("halo-bg"), "output: {}", logs.output);
+
+        let _ = std::process::Command::new("kill").arg(pid.to_string()).output();
+        let _ = std::fs::remove_dir_all(".legus");
+    }
 
     #[test]
     fn test_edit_rejects_empty_old_string() {
