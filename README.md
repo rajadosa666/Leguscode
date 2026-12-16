@@ -38,17 +38,28 @@ CLI agent coding berbahasa Rust. Satu agent loop, banyak provider LLM.
 
 ## Instalasi
 
-### Windows (npm)
+### Windows (dua cara)
+
+Paket npm berisi biner Windows x64 dan Linux x64. Pilih salah satu:
+
+Cara 1, npm langsung:
 
 ```powershell
 npm install -g leguscode
 legus --help
 ```
 
+Cara 2, skrip PowerShell (pembungkus npm: memeriksa Node 18+, memasang paket,
+lalu menjalankan `legus --version`):
+
+```powershell
+irm https://raw.githubusercontent.com/rajadosa666/Leguscode/main/scripts/install.ps1 | iex
+```
+
 Tanpa install global: `npx leguscode --help`.
 
-Butuh Node.js 18 atau lebih baru. Paket `leguscode` hanya berisi binary
-Windows x64; platform lain belum didukung lewat npm.
+Butuh Node.js 18 atau lebih baru. Tidak perlu admin: npm global di Windows
+menulis ke `%APPDATA%\npm`. Arsitektur lain (mis. ARM) pasang dari sumber.
 
 ### Dari sumber (semua platform)
 
