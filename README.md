@@ -84,13 +84,20 @@ Buat `legus.json` di direktori kerja:
   "compact_at_percent": 80,
   "lsp": {
     "rust": { "command": "rust-analyzer" }
+  },
+  "mcp": {
+    "servers": {
+      "fs": { "command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "."] }
+    }
   }
 }
 ```
 
 Field `type` wajib: `OpenAICompatible` atau `Anthropic`.
 `timeout_secs`, `max_iterations`, `max_context_tokens`, `compact_at_percent`,
-dan `lsp` opsional. Isi `lsp` hanya bila server bahasanya terpasang; tanpa itu
+`lsp`, dan `mcp` opsional. Tool MCP muncul sebagai `mcp__<server>__<tool>` dan
+hanya ditawarkan di mode build; pemakaian pertama tiap server meminta izin
+(kecuali preset `hurricane`). Isi `lsp` hanya bila server bahasanya terpasang; tanpa itu
 tool LSP menjawab bahwa server belum diatur. Riwayat diringkas otomatis saat pemakaian melewati
 `compact_at_percent` (bawaan 80) dari `max_context_tokens` (bawaan 100000).
 
@@ -132,6 +139,13 @@ ctrl+c                 keluar
 Perintah yang dulu ada di CLI kini di TUI: `/undo` membatalkan perubahan berkas
 terakhir, `/rewind` mengembalikan pesan ke sebelum permintaan terakhir,
 `/new` memulai sesi baru.
+
+## Rilis
+
+`npm-release.yml` berjalan saat tag `v*` didorong. Untuk membuat tag tanpa
+mengetik git, jalankan workflow **Tag rilis** dari tab Actions dengan input
+versi (misal `0.2.0`). Paket diterbitkan setelah kedua biner (Windows dan
+Linux) berhasil dibangun.
 
 ## Build
 

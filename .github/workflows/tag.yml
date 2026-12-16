@@ -1,0 +1,38 @@
+name: Tag rilis
+
+# Membuat tag v<versi> dan mendorongnya, yang kemudian memicu
+# npm-release.yml. Sengaja manual: menerbitkan paket npm otomatis setiap
+# push ke main berisiko dan tidak bisa dibatalkan.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Versi tanpa awalan v, misal 0.2.0"
+        required: true
+
+jobs:
+  tag:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Validasi versi
+        run: |
+          v="${{ inputs.version }}"
+          if ! echo "$v" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "GAGAL: versi harus berbentuk X.Y.Z, bukan '$v'"
+            exit 1
+          fi
+          if git rev-parse "v$v" >/dev/null 2>&1; then
+            echo "GAGAL: tag v$v sudah ada"
+            exit 1
+          fi
+
+      - name: Buat dan push tag
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git tag -a "v${{ inputs.version }}" -m "Rilis v${{ inputs.version }}"
+          git push origin "v${{ inputs.version }}"

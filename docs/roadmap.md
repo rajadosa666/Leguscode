@@ -19,12 +19,14 @@ Sudah berjalan:
 - Ringkasan konteks otomatis di 80% batas (bisa diatur), menjaga pasangan tool.
 - Tool LSP `definition`, `references`, `diagnostics` lewat server dari
   `legus.json`; diagnostik ditempel setelah edit bila server sudah jalan.
+- Klien MCP stdio: server dari `mcp.servers` dijalankan per permintaan, tool
+  muncul sebagai `mcp__<server>__<tool>`, izin sekali per server.
 - `legus undo` membatalkan perubahan berkas terakhir; `legus rewind` atau
   `/rewind` mengembalikan pesan ke sebelum permintaan terakhir.
 - TUI: panel seragam, palette `ctrl+k`, penggulung, pilihan aksen.
 - CI Windows (build + 57 test) dan paket npm `@wahanggaaa/legus`.
 
-Belum ada: MCP, input gambar, proses latar.
+Belum ada: input gambar, proses latar.
 
 ## Prinsip
 
@@ -184,7 +186,7 @@ Claude Code).
 
 ---
 
-## 5. Klien MCP
+## 5. Klien MCP — SELESAI (stdio)
 
 **Tujuan**: memakai tool dari server MCP (database, browser, issue tracker).
 
