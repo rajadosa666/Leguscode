@@ -38,6 +38,13 @@ fn validate_path(path: &str, allow_outside: bool) -> Result<PathBuf> {
         return Err(anyhow::anyhow!("Path absolut tidak diizinkan: {path}"));
     }
 
+    // Folder cadangan milik tool sendiri: menulis ke sana merusak mekanisme undo.
+    if p.components().any(|c| c.as_os_str() == ".legus") {
+        return Err(anyhow::anyhow!(
+            "Path di dalam .legus tidak boleh disentuh tool: {path}"
+        ));
+    }
+
     // Tolak komponen `..` (traversal di luar working directory)
     for component in p.components() {
         if matches!(component, Component::ParentDir) {
@@ -196,6 +203,18 @@ fn undo_last_at(log: &str) -> Result<String> {
         .get("path")
         .and_then(|p| p.as_str())
         .ok_or_else(|| anyhow::anyhow!("Catatan cadangan rusak"))?;
+    // Log cadangan adalah berkas biasa; jangan percaya isinya untuk menulis
+    // ke luar direktori kerja.
+    let target = std::path::Path::new(path);
+    if target.is_absolute()
+        || target.has_root()
+        || target.components().any(|c| c.as_os_str() == "..")
+    {
+        return Err(anyhow::anyhow!(
+            "Catatan cadangan menunjuk path di luar folder kerja: {path}"
+        ));
+    }
+
     let previous = v.get("previous").and_then(|p| p.as_str());
 
     match previous {
@@ -231,7 +250,16 @@ fn write_file(args: Value, allow_outside: bool) -> Result<ToolResult> {
             .with_context(|| format!("Gagal membuat direktori {}", parent.display()))?;
     }
 
-    let previous = std::fs::read_to_string(&p).ok();
+    let previous = match std::fs::read_to_string(&p) {
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            return Err(anyhow::anyhow!(
+                "{} ada tetapi tidak bisa dibaca ({e}); penulisan dibatalkan agar isinya tidak rusak",
+                p.display()
+            ))
+        }
+    };
     record_backup(&p, previous.as_deref())?;
     std::fs::write(&p, content).with_context(|| format!("Gagal menulis {}", p.display()))?;
 
@@ -319,6 +347,12 @@ fn edit_file(args: Value, allow_outside: bool) -> Result<ToolResult> {
         .get("new_string")
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow::anyhow!("'new_string' diperlukan untuk tool edit"))?;
+    if old_str.is_empty() {
+        return Err(anyhow::anyhow!(
+            "old_string kosong; sebutkan teks yang ingin diganti"
+        ));
+    }
+
     let p = validate_path(path, allow_outside)?;
 
     let mut content = std::fs::read_to_string(&p)
@@ -796,6 +830,62 @@ pub fn default_tools() -> ToolRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_edit_rejects_empty_old_string() {
+        let path = "edit_empty_test.txt";
+        std::fs::write(path, "isi asli").unwrap();
+        let r = edit_file(
+            serde_json::json!({"path": path, "old_string": "", "new_string": "x"}),
+            false,
+        );
+        assert!(r.is_err(), "edit dengan old_string kosong harus ditolak");
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "isi asli");
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn test_write_refuses_to_clobber_unreadable_file() {
+        let path = "binary_guard_test.bin";
+        std::fs::write(path, [0xffu8, 0xfe, 0x00, 0x01]).unwrap();
+        let r = write_file(
+            serde_json::json!({"path": path, "content": "teks"}),
+            false,
+        );
+        assert!(r.is_err(), "berkas tak terbaca harus membatalkan write");
+        assert_eq!(std::fs::read(path).unwrap(), vec![0xff, 0xfe, 0x00, 0x01]);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn test_write_still_overwrites_text_file() {
+        let path = "text_overwrite_test.txt";
+        std::fs::write(path, "lama").unwrap();
+        let r = write_file(serde_json::json!({"path": path, "content": "baru"}), false).unwrap();
+        assert!(r.success);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "baru");
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn test_validate_path_rejects_backup_dir() {
+        assert!(validate_path(".legus/backups.jsonl", false).is_err());
+    }
+
+    #[test]
+    fn test_undo_rejects_absolute_path_from_log() {
+        let log = ".legus/t_abs.jsonl";
+        let _ = std::fs::remove_file(log);
+        std::fs::create_dir_all(".legus").ok();
+        record_backup_at(
+            std::path::Path::new("/tmp/di_luar.txt"),
+            Some("x"),
+            log,
+        )
+        .unwrap();
+        assert!(undo_last_at(log).is_err(), "path absolut harus ditolak");
+        let _ = std::fs::remove_file(log);
+    }
 
     #[test]
     fn test_replace_fuzzy_exact_match() {

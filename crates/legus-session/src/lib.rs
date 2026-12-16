@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use uuid::Uuid;
@@ -28,6 +28,8 @@ impl SessionStore {
                 path
             )
         })?;
+        let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
+        let _ = conn.pragma_update(None, "foreign_keys", true);
 
         // Tabel sesi
         conn.execute(
@@ -129,14 +131,13 @@ impl SessionStore {
 
     /// Catat titik balik: posisi pesan terakhir sebelum permintaan berikutnya.
     pub fn checkpoint(&mut self, session_id: &str) -> Result<()> {
-        let last: i64 = self
-            .conn
-            .query_row(
-                "SELECT COALESCE(MAX(id), 0) FROM messages WHERE session_id = ?1",
-                params![session_id],
-                |row| row.get(0),
-            )
-            .unwrap_or(0);
+        // COALESCE menjamin selalu ada satu baris, jadi kegagalan di sini nyata
+        // dan tidak boleh dianggap posisi 0.
+        let last: i64 = self.conn.query_row(
+            "SELECT COALESCE(MAX(id), 0) FROM messages WHERE session_id = ?1",
+            params![session_id],
+            |row| row.get(0),
+        )?;
         self.conn.execute(
             "INSERT INTO checkpoints (session_id, message_id) VALUES (?1, ?2)",
             params![session_id, last],
@@ -155,7 +156,7 @@ impl SessionStore {
                 params![session_id],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
-            .ok();
+            .optional()?;
         let Some((checkpoint_id, message_id)) = row else {
             return Ok(None);
         };
@@ -194,6 +195,10 @@ impl SessionStore {
             "DELETE FROM messages WHERE session_id = ?1",
             params![session_id],
         )?;
+        self.conn.execute(
+            "DELETE FROM checkpoints WHERE session_id = ?1",
+            params![session_id],
+        )?;
         Ok(())
     }
 
@@ -212,7 +217,11 @@ impl SessionStore {
 
     /// Hapus sesi beserta seluruh pesannya.
     pub fn delete_session(&mut self, session_id: &str) -> Result<()> {
-        // Hapus pesan lebih dulu agar tidak melanggar foreign key.
+        // Hapus anak lebih dulu agar tidak melanggar foreign key.
+        self.conn.execute(
+            "DELETE FROM checkpoints WHERE session_id = ?1",
+            params![session_id],
+        )?;
         self.conn.execute(
             "DELETE FROM messages WHERE session_id = ?1",
             params![session_id],
@@ -269,6 +278,20 @@ mod tests {
 
         // Titik sudah terpakai, rewind berikutnya tidak ada.
         assert_eq!(store.rewind("s").unwrap(), None);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_delete_session_removes_checkpoints() {
+        let path = temp_db_path();
+        let mut store = SessionStore::open(&path).unwrap();
+        store.ensure_session("s").unwrap();
+        store.add_message("s", "user", "a").unwrap();
+        store.checkpoint("s").unwrap();
+        store.delete_session("s").unwrap();
+
+        assert!(store.rewind("s").unwrap().is_none());
+        assert!(store.list_sessions().unwrap().is_empty());
         let _ = std::fs::remove_file(&path);
     }
 
