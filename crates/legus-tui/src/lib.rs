@@ -396,6 +396,8 @@ struct App {
     run_session: Option<String>,
     /// Prompt yang menunggu agen selesai.
     queued: VecDeque<String>,
+    /// Status MCP terakhir dari pemeriksaan saat agent berjalan.
+    mcp_status: Vec<(String, String)>,
     /// Sidebar sesi di kiri.
     sidebar: bool,
     accent_idx: usize,
@@ -445,6 +447,7 @@ impl App {
             started: None,
             run_session: None,
             queued: VecDeque::new(),
+            mcp_status: Vec::new(),
             sidebar: true,
             accent_idx: 0,
             sessions: Vec::new(),
@@ -1132,7 +1135,7 @@ fn mcp_state_from(mut servers: std::collections::HashMap<String, legus_config::M
                     format!("stdio  {command} {args}")
                 }
             };
-            (name, transport, "memeriksa…".to_string())
+            (name, transport, "belum diperiksa".to_string())
         })
         .collect();
     items.sort_by(|a, b| a.0.cmp(&b.0));
@@ -1407,7 +1410,7 @@ fn handle_modal(
                     app.input = cmd.clone();
                     app.cursor = app.input.len();
                     keep = false;
-                    run_command(app, sessions, &*registry, config, tx);
+                    run_command(app, sessions, &*registry, config);
                 } else {
                     keep = false;
                 }
@@ -2044,10 +2047,19 @@ async fn run_inner(
                 UiEvent::Status(s) => app.status = s,
                 UiEvent::Usage(u) => app.usage = u,
                 UiEvent::McpStatus(list) => {
+                    for s in &list {
+                        if let Some(existing) =
+                            app.mcp_status.iter_mut().find(|(name, _)| *name == s.name)
+                        {
+                            existing.1 = s.detail.clone();
+                        } else {
+                            app.mcp_status.push((s.name.clone(), s.detail.clone()));
+                        }
+                    }
                     if let Some(Modal::Mcp(st)) = app.modals.last_mut() {
-                        for s in list {
+                        for s in &list {
                             if let Some(row) = st.items.iter_mut().find(|r| r.0 == s.name) {
-                                row.2 = s.detail;
+                                row.2 = s.detail.clone();
                             }
                         }
                     }
@@ -2183,7 +2195,7 @@ fn handle_key(
         KeyCode::Enter => {
             if app.popup.is_some() {
                 if accept_popup(app) {
-                    run_command(app, sessions, &*registry, config, tx);
+                    run_command(app, sessions, &*registry, config);
                 }
             } else if app.running {
                 // Simpan untuk dijalankan setelah agen selesai.
@@ -2194,7 +2206,7 @@ fn handle_key(
                     app.push("info", "prompt masuk antrean");
                 }
             } else if app.input.trim_start().starts_with('/') {
-                run_command(app, sessions, &*registry, config, tx);
+                run_command(app, sessions, &*registry, config);
             } else if !app.input.trim().is_empty() {
                 send_prompt(app, tx, &*registry, config, tools, sessions);
             }
@@ -2202,7 +2214,7 @@ fn handle_key(
         KeyCode::Tab => {
             if app.popup.is_some() {
                 if accept_popup(app) {
-                    run_command(app, sessions, &*registry, config, tx);
+                    run_command(app, sessions, &*registry, config);
                 }
             } else if !app.running {
                 app.mode = match app.mode {
@@ -2364,7 +2376,6 @@ fn run_command(
     sessions: &mut SessionStore,
     registry: &Arc<ProviderRegistry>,
     config: &AppConfig,
-    tx: &mpsc::UnboundedSender<UiEvent>,
 ) {
     let text = app.input.trim().to_string();
     let mut parts = text.splitn(2, ' ');
@@ -2432,28 +2443,13 @@ fn run_command(
         }
         "/mcp" => {
             let servers = legus_config::load_mcp_servers().unwrap_or_default();
-            app.modals.push(Modal::Mcp(mcp_state_from(servers.clone())));
-            let tx2 = tx.clone();
-            tokio::spawn(async move {
-                let mut out = Vec::new();
-                for (name, cfg) in servers {
-                    let detail = match legus_runtime::mcp::McpClient::start(&name, &cfg).await {
-                        Ok(c) => {
-                            let mut s = format!("ok · {} tool", c.tools().len());
-                            if c.supports_resources() {
-                                s.push_str(" · res");
-                            }
-                            if c.supports_prompts() {
-                                s.push_str(" · prm");
-                            }
-                            s
-                        }
-                        Err(e) => format!("gagal: {e}"),
-                    };
-                    out.push(legus_runtime::McpServerStatus { name, detail });
+            let mut st = mcp_state_from(servers);
+            for row in &mut st.items {
+                if let Some((_, status)) = app.mcp_status.iter().find(|(name, _)| *name == row.0) {
+                    row.2 = status.clone();
                 }
-                let _ = tx2.send(UiEvent::McpStatus(out));
-            });
+            }
+            app.modals.push(Modal::Mcp(st));
         }
         "/mode" => {
             if arg.is_empty() {
@@ -2620,7 +2616,7 @@ mod tests {
         let st = mcp_state_from(map);
         assert_eq!(st.items[0].0, "alpha");
         assert_eq!(st.items[0].1, "http  https://x/mcp");
-        assert_eq!(st.items[0].2, "memeriksa…");
+        assert_eq!(st.items[0].2, "belum diperiksa");
         assert_eq!(st.items[1].0, "zeta");
         assert_eq!(st.items[1].1, "stdio  npx -y srv");
     }

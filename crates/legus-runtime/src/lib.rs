@@ -374,9 +374,21 @@ jangan menjalankan perintah shell. Rancang langkah lalu jelaskan rencananya.",
     let mut mcp_owner: std::collections::HashMap<String, (String, McpKind)> =
         std::collections::HashMap::new();
     let mut mcp_tools: Vec<Tool> = Vec::new();
+    let mut mcp_statuses: Vec<McpServerStatus> = Vec::new();
     for (server, cfg) in mcp_servers {
         match mcp::McpClient::start(server, cfg).await {
             Ok(client) => {
+                let mut detail = format!("ok · {} tool", client.tools().len());
+                if client.supports_resources() {
+                    detail.push_str(" · res");
+                }
+                if client.supports_prompts() {
+                    detail.push_str(" · prm");
+                }
+                mcp_statuses.push(McpServerStatus {
+                    name: server.clone(),
+                    detail,
+                });
                 for (name, kind, tool) in mcp_tool_specs(server, &client) {
                     mcp_owner.insert(name, (server.clone(), kind));
                     mcp_tools.push(tool);
@@ -384,10 +396,19 @@ jangan menjalankan perintah shell. Rancang langkah lalu jelaskan rencananya.",
                 mcp_clients.insert(server.clone(), client);
             }
             Err(e) => {
+                mcp_statuses.push(McpServerStatus {
+                    name: server.clone(),
+                    detail: format!("gagal: {e}"),
+                });
                 if let Some(ref tx) = tx {
                     let _ = tx.send(UiEvent::Status(format!("MCP {server} gagal: {e}")));
                 }
             }
+        }
+    }
+    if !mcp_statuses.is_empty() {
+        if let Some(ref tx) = tx {
+            let _ = tx.send(UiEvent::McpStatus(mcp_statuses));
         }
     }
     let base_tools = tools.clone();

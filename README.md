@@ -134,7 +134,7 @@ shift+enter / ctrl+j   baris baru
 @                      pilih berkas
 /                      menu perintah
 /settings              atur provider, model, izin, tampilan
-/mcp                   daftar server MCP beserta status koneksinya
+/mcp                   daftar server MCP beserta status dari pemeriksaan terakhir
 /sessions              daftar sesi
 /mode breeze|gale|hurricane   preset izin
 tab                    ganti mode plan/build
