@@ -30,6 +30,20 @@ fn validate_path(path: &str, allow_outside: bool) -> Result<PathBuf> {
         return Ok(p);
     }
 
+    // Symlink bisa menunjuk ke luar folder walau path-nya relatif.
+    let probe = if p.exists() {
+        p.clone()
+    } else {
+        p.parent().map(|x| x.to_path_buf()).unwrap_or_default()
+    };
+    if let (Ok(target), Ok(cwd)) = (std::fs::canonicalize(&probe), std::env::current_dir()) {
+        if !target.starts_with(&cwd) {
+            return Err(anyhow::anyhow!(
+                "Path keluar folder kerja melalui symlink: {path}"
+            ));
+        }
+    }
+
     // Tolak path absolut. `has_root()` juga menangkap path berakar tanpa
     // drive seperti "/etc/passwd" dan "\Windows\x" yang di Windows
     // dianggap relatif oleh is_absolute() tetapi tetap keluar dari
@@ -425,6 +439,10 @@ fn grep_files(args: Value, allow_outside: bool) -> Result<ToolResult> {
                 return;
             }
             let path = entry.path();
+            let meta = std::fs::symlink_metadata(&path).ok();
+            if meta.as_ref().map(|m| m.file_type().is_symlink()).unwrap_or(false) {
+                continue;
+            }
             if path.is_dir() {
                 let name = entry.file_name();
                 let name = name.to_string_lossy();
@@ -433,6 +451,10 @@ fn grep_files(args: Value, allow_outside: bool) -> Result<ToolResult> {
                 }
                 walk(&path, re, results, depth + 1);
             } else if path.is_file() {
+                // Lewati berkas besar: grep bukan pembaca log.
+                if meta.as_ref().map(|m| m.len()).unwrap_or(0) > 512 * 1024 {
+                    continue;
+                }
                 let Ok(content) = std::fs::read_to_string(&path) else { continue };
                 for (i, line) in content.lines().enumerate() {
                     if re.is_match(line) {
@@ -462,6 +484,9 @@ fn grep_files(args: Value, allow_outside: bool) -> Result<ToolResult> {
 /// remote sengaja tidak ada di daftar.
 const GIT_ALLOWED: [&str; 8] = ["status", "diff", "log", "show", "add", "commit", "branch", "rev-parse"];
 
+/// Flag yang bisa menghapus riwayat atau menulis ke berkas.
+const GIT_BLOCKED: [&str; 6] = ["-D", "-d", "-f", "--force", "--output", "--no-verify"];
+
 fn git_tool(args: Value, _allow_outside: bool) -> Result<ToolResult> {
     let list = args
         .get("args")
@@ -478,6 +503,13 @@ fn git_tool(args: Value, _allow_outside: bool) -> Result<ToolResult> {
             return Err(anyhow::anyhow!("argumen git tidak aman: {s}"));
         }
         argv.push(s.to_string());
+    }
+
+    if let Some(bad) = argv
+        .iter()
+        .find(|a| GIT_BLOCKED.contains(&a.as_str()) || a.starts_with("--output="))
+    {
+        return Err(anyhow::anyhow!("flag git tidak diizinkan: {bad}"));
     }
 
     let Some(sub) = argv.first() else {
@@ -557,12 +589,40 @@ fn run_bash(args: Value, _allow_outside: bool) -> Result<ToolResult> {
         }
     }
 
+    /// Batas waktu satu perintah shell.
+    const BASH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+    /// Batas panjang output yang dikembalikan ke model.
+    const BASH_MAX_OUTPUT: usize = 20_000;
+
     let (shell, flag) = shell_command();
-    let output = std::process::Command::new(shell)
+    let mut child = std::process::Command::new(shell)
         .arg(flag)
         .arg(command)
-        .output()
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
         .map_err(|e| anyhow::anyhow!("Gagal menjalankan perintah: {e}"))?;
+
+    // Tanpa batas waktu, perintah seperti `yes` membuat agent menggantung.
+    let deadline = std::time::Instant::now() + BASH_TIMEOUT;
+    let mut timed_out = false;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {}
+            Err(e) => return Err(anyhow::anyhow!("Gagal menunggu perintah: {e}")),
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            timed_out = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+
+    let output = child
+        .wait_with_output()
+        .map_err(|e| anyhow::anyhow!("Gagal membaca output perintah: {e}"))?;
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -577,8 +637,16 @@ fn run_bash(args: Value, _allow_outside: bool) -> Result<ToolResult> {
         out.push_str(stderr.trim_end());
     }
 
+    if timed_out {
+        out.push_str("\n--- DIHENTIKAN: melewati batas 60 detik ---");
+    }
+    if out.chars().count() > BASH_MAX_OUTPUT {
+        let cut: String = out.chars().take(BASH_MAX_OUTPUT).collect();
+        out = format!("{cut}\n--- output dipotong di 20.000 karakter ---");
+    }
+
     Ok(ToolResult {
-        success: output.status.success(),
+        success: output.status.success() && !timed_out,
         output: if out.is_empty() { "(tidak ada output)".to_string() } else { out },
     })
 }
@@ -592,11 +660,21 @@ fn is_skipped_path(path: &str) -> bool {
 }
 
 /// Cari berkas berdasarkan pola glob, misal `**/*.rs`.
-fn glob_tool(args: Value, _allow_outside: bool) -> Result<ToolResult> {
+fn glob_tool(args: Value, allow_outside: bool) -> Result<ToolResult> {
     let pattern = args
         .get("pattern")
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow::anyhow!("'pattern' diperlukan untuk tool glob"))?;
+
+    if !allow_outside
+        && (pattern.starts_with('/')
+            || pattern.contains("..")
+            || std::path::Path::new(pattern).is_absolute())
+    {
+        return Err(anyhow::anyhow!(
+            "pola glob keluar folder kerja; pakai preset hurricane bila memang perlu"
+        ));
+    }
 
     const MAX: usize = 200;
 
@@ -1013,6 +1091,22 @@ mod tests {
         let r = run_bash(serde_json::json!({"command": "echo halo"}), false).unwrap();
         assert!(r.success);
         assert!(r.output.contains("halo"));
+    }
+
+    #[test]
+    fn test_git_rejects_destructive_flags() {
+        assert!(git_tool(serde_json::json!({"args": ["branch", "-D", "main"]}), false).is_err());
+        assert!(git_tool(serde_json::json!({"args": ["diff", "--output=out.txt"]}), false).is_err());
+        // Flag aman tetap lolos.
+        assert!(git_tool(serde_json::json!({"args": ["status", "--short"]}), false).is_ok());
+    }
+
+    #[test]
+    fn test_glob_rejects_parent_pattern() {
+        assert!(glob_tool(serde_json::json!({"pattern": "../**/*.rs"}), false).is_err());
+        assert!(glob_tool(serde_json::json!({"pattern": "/etc/**"}), false).is_err());
+        // Pola biasa tetap lolos.
+        assert!(glob_tool(serde_json::json!({"pattern": "**/*.rs"}), false).is_ok());
     }
 
     #[test]
