@@ -36,7 +36,13 @@ fn validate_path(path: &str, allow_outside: bool) -> Result<PathBuf> {
     } else {
         p.parent().map(|x| x.to_path_buf()).unwrap_or_default()
     };
-    if let (Ok(target), Ok(cwd)) = (std::fs::canonicalize(&probe), std::env::current_dir()) {
+    // Kedua sisi harus dikanonikalisasi: di Windows hasil canonicalize
+    // memakai prefiks \\?\ yang tidak sama dengan current_dir() biasa.
+    let target = std::fs::canonicalize(&probe).ok();
+    let cwd = std::env::current_dir()
+        .ok()
+        .and_then(|c| std::fs::canonicalize(c).ok());
+    if let (Some(target), Some(cwd)) = (target, cwd) {
         if !target.starts_with(&cwd) {
             return Err(anyhow::anyhow!(
                 "Path keluar folder kerja melalui symlink: {path}"
