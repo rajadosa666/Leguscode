@@ -98,6 +98,13 @@ impl PermissionMode {
     }
 }
 
+/// Status satu server MCP untuk ditampilkan di TUI.
+#[derive(Debug, Clone)]
+pub struct McpServerStatus {
+    pub name: String,
+    pub detail: String,
+}
+
 /// Event yang dikirim ke TUI selama agent berjalan.
 pub enum UiEvent {
     /// Potongan teks asisten (streaming).
@@ -112,6 +119,8 @@ pub enum UiEvent {
     Usage(Usage),
     /// Hasil pengambilan daftar model dari provider.
     Models(Result<Vec<String>, String>),
+    /// Status koneksi server MCP.
+    McpStatus(Vec<McpServerStatus>),
     /// Minta izin menjalankan perintah shell. TUI membalas lewat `reply`.
     Permission {
         command: String,

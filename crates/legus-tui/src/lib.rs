@@ -230,7 +230,7 @@ struct SessionList {
 
 /// Daftar server MCP dari konfigurasi.
 struct McpState {
-    items: Vec<(String, String)>, // nama, transport
+    items: Vec<(String, String, String)>, // nama, transport, status
 }
 
 /// Pemilih model untuk satu provider.
@@ -1118,7 +1118,7 @@ fn panel_sessions(list: &SessionList) -> Panel {
 }
 
 fn mcp_state_from(mut servers: std::collections::HashMap<String, legus_config::McpServerConfig>) -> McpState {
-    let mut items: Vec<(String, String)> = servers
+    let mut items: Vec<(String, String, String)> = servers
         .drain()
         .map(|(name, cfg)| {
             let transport = if let Some(url) = cfg.url.as_deref().filter(|u| !u.is_empty()) {
@@ -1132,7 +1132,7 @@ fn mcp_state_from(mut servers: std::collections::HashMap<String, legus_config::M
                     format!("stdio  {command} {args}")
                 }
             };
-            (name, transport)
+            (name, transport, "memeriksa…".to_string())
         })
         .collect();
     items.sort_by(|a, b| a.0.cmp(&b.0));
@@ -1143,10 +1143,18 @@ fn panel_mcp(st: &McpState) -> Panel {
     let items: Vec<PanelItem> = st
         .items
         .iter()
-        .map(|(name, transport)| PanelItem {
-            section: None,
-            label: name.clone(),
-            value: transport.clone(),
+        .map(|(name, transport, status)| {
+            // Status lebih dulu supaya selalu terlihat; transport menyusul dan
+            // dipotong agar tidak menabrak label di layar sempit.
+            let mut value = format!(" {status}  ·  {transport}");
+            if value.chars().count() > 25 {
+                value = value.chars().take(24).collect::<String>() + "…";
+            }
+            PanelItem {
+                section: None,
+                label: name.clone(),
+                value,
+            }
         })
         .collect();
     Panel {
@@ -1399,7 +1407,7 @@ fn handle_modal(
                     app.input = cmd.clone();
                     app.cursor = app.input.len();
                     keep = false;
-                    run_command(app, sessions, &*registry, config);
+                    run_command(app, sessions, &*registry, config, tx);
                 } else {
                     keep = false;
                 }
@@ -2035,6 +2043,15 @@ async fn run_inner(
                 UiEvent::AssistantText(t) => app.partial.push_str(&t),
                 UiEvent::Status(s) => app.status = s,
                 UiEvent::Usage(u) => app.usage = u,
+                UiEvent::McpStatus(list) => {
+                    if let Some(Modal::Mcp(st)) = app.modals.last_mut() {
+                        for s in list {
+                            if let Some(row) = st.items.iter_mut().find(|r| r.0 == s.name) {
+                                row.2 = s.detail;
+                            }
+                        }
+                    }
+                }
                 UiEvent::Models(res) => {
                     if let Some(Modal::ModelPicker(mp)) = app.modals.last_mut() {
                         mp.loading = false;
@@ -2166,7 +2183,7 @@ fn handle_key(
         KeyCode::Enter => {
             if app.popup.is_some() {
                 if accept_popup(app) {
-                    run_command(app, sessions, &*registry, config);
+                    run_command(app, sessions, &*registry, config, tx);
                 }
             } else if app.running {
                 // Simpan untuk dijalankan setelah agen selesai.
@@ -2177,7 +2194,7 @@ fn handle_key(
                     app.push("info", "prompt masuk antrean");
                 }
             } else if app.input.trim_start().starts_with('/') {
-                run_command(app, sessions, &*registry, config);
+                run_command(app, sessions, &*registry, config, tx);
             } else if !app.input.trim().is_empty() {
                 send_prompt(app, tx, &*registry, config, tools, sessions);
             }
@@ -2185,7 +2202,7 @@ fn handle_key(
         KeyCode::Tab => {
             if app.popup.is_some() {
                 if accept_popup(app) {
-                    run_command(app, sessions, &*registry, config);
+                    run_command(app, sessions, &*registry, config, tx);
                 }
             } else if !app.running {
                 app.mode = match app.mode {
@@ -2342,7 +2359,13 @@ fn accept_popup(app: &mut App) -> bool {
     false
 }
 
-fn run_command(app: &mut App, sessions: &mut SessionStore, registry: &Arc<ProviderRegistry>, config: &AppConfig) {
+fn run_command(
+    app: &mut App,
+    sessions: &mut SessionStore,
+    registry: &Arc<ProviderRegistry>,
+    config: &AppConfig,
+    tx: &mpsc::UnboundedSender<UiEvent>,
+) {
     let text = app.input.trim().to_string();
     let mut parts = text.splitn(2, ' ');
     let cmd = parts.next().unwrap_or("");
@@ -2409,7 +2432,28 @@ fn run_command(app: &mut App, sessions: &mut SessionStore, registry: &Arc<Provid
         }
         "/mcp" => {
             let servers = legus_config::load_mcp_servers().unwrap_or_default();
-            app.modals.push(Modal::Mcp(mcp_state_from(servers)));
+            app.modals.push(Modal::Mcp(mcp_state_from(servers.clone())));
+            let tx2 = tx.clone();
+            tokio::spawn(async move {
+                let mut out = Vec::new();
+                for (name, cfg) in servers {
+                    let detail = match legus_runtime::mcp::McpClient::start(&name, &cfg).await {
+                        Ok(c) => {
+                            let mut s = format!("ok · {} tool", c.tools().len());
+                            if c.supports_resources() {
+                                s.push_str(" · res");
+                            }
+                            if c.supports_prompts() {
+                                s.push_str(" · prm");
+                            }
+                            s
+                        }
+                        Err(e) => format!("gagal: {e}"),
+                    };
+                    out.push(legus_runtime::McpServerStatus { name, detail });
+                }
+                let _ = tx2.send(UiEvent::McpStatus(out));
+            });
         }
         "/mode" => {
             if arg.is_empty() {
@@ -2576,6 +2620,7 @@ mod tests {
         let st = mcp_state_from(map);
         assert_eq!(st.items[0].0, "alpha");
         assert_eq!(st.items[0].1, "http  https://x/mcp");
+        assert_eq!(st.items[0].2, "memeriksa…");
         assert_eq!(st.items[1].0, "zeta");
         assert_eq!(st.items[1].1, "stdio  npx -y srv");
     }
