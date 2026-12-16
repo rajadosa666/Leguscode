@@ -87,7 +87,7 @@ async fn test_definition_tool_through_agent_loop() {
         None,
         PermissionMode::Breeze,
         AgentMode::Build,
-        &std::collections::HashMap::new(),
+        None,
         0,
     )
     .await

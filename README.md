@@ -106,7 +106,9 @@ Field `type` wajib: `OpenAICompatible` atau `Anthropic`.
 `mcp__<server>__<tool>` dan hanya ditawarkan di mode build; pemakaian pertama
 tiap server meminta izin (kecuali preset `hurricane`). Bila server mengiklankan
 resources atau prompts, tersedia pula `mcp__<server>__list_resources`,
-`__read_resource`, `__list_prompts`, `__get_prompt`. Pagination `nextCursor`
+`__read_resource`, `__list_prompts`, `__get_prompt`. Server MCP dijalankan sekali
+saat TUI mulai dan dipakai ulang untuk semua prompt; prosesnya dimatikan saat
+keluar. Pagination `nextCursor`
 diikuti otomatis dan notifikasi `list_changed` memicu muat ulang daftar tool. Isi `lsp` hanya bila server bahasanya terpasang; tanpa itu
 tool LSP menjawab bahwa server belum diatur. Riwayat diringkas otomatis saat pemakaian melewati
 `compact_at_percent` (bawaan 80) dari `max_context_tokens` (bawaan 100000).
@@ -134,7 +136,7 @@ shift+enter / ctrl+j   baris baru
 @                      pilih berkas
 /                      menu perintah
 /settings              atur provider, model, izin, tampilan
-/mcp                   daftar server MCP beserta status dari pemeriksaan terakhir
+/mcp                   daftar server MCP beserta status koneksinya
 /sessions              daftar sesi
 /mode breeze|gale|hurricane   preset izin
 tab                    ganti mode plan/build

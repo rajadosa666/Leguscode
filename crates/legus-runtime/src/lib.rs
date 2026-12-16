@@ -320,7 +320,7 @@ pub async fn run_agent(
     tx: Option<mpsc::UnboundedSender<UiEvent>>,
     perms: PermissionMode,
     mode: AgentMode,
-    mcp_servers: &std::collections::HashMap<String, legus_config::McpServerConfig>,
+    mcp: Option<&std::sync::Arc<tokio::sync::Mutex<mcp::McpManager>>>,
     depth: usize,
 ) -> Result<(String, Vec<Message>, Usage)> {
     let provider = provider_name
@@ -367,48 +367,17 @@ jangan menjalankan perintah shell. Rancang langkah lalu jelaskan rencananya.",
     let mut lsp_clients: std::collections::HashMap<String, lsp::LspClient> =
         std::collections::HashMap::new();
 
-    // Server MCP dijalankan sekali per permintaan; satu server gagal tidak
-    // menggagalkan yang lain.
-    let mut mcp_clients: std::collections::HashMap<String, mcp::McpClient> =
-        std::collections::HashMap::new();
+    // Klien MCP dimiliki pemanggil (TUI) dan dipakai ulang lintas prompt.
     let mut mcp_owner: std::collections::HashMap<String, (String, McpKind)> =
         std::collections::HashMap::new();
     let mut mcp_tools: Vec<Tool> = Vec::new();
-    let mut mcp_statuses: Vec<McpServerStatus> = Vec::new();
-    for (server, cfg) in mcp_servers {
-        match mcp::McpClient::start(server, cfg).await {
-            Ok(client) => {
-                let mut detail = format!("ok · {} tool", client.tools().len());
-                if client.supports_resources() {
-                    detail.push_str(" · res");
-                }
-                if client.supports_prompts() {
-                    detail.push_str(" · prm");
-                }
-                mcp_statuses.push(McpServerStatus {
-                    name: server.clone(),
-                    detail,
-                });
-                for (name, kind, tool) in mcp_tool_specs(server, &client) {
-                    mcp_owner.insert(name, (server.clone(), kind));
-                    mcp_tools.push(tool);
-                }
-                mcp_clients.insert(server.clone(), client);
+    if let Some(mcp) = mcp {
+        let mgr = mcp.lock().await;
+        for (server, client) in &mgr.clients {
+            for (name, kind, tool) in mcp_tool_specs(server, client) {
+                mcp_owner.insert(name, (server.clone(), kind));
+                mcp_tools.push(tool);
             }
-            Err(e) => {
-                mcp_statuses.push(McpServerStatus {
-                    name: server.clone(),
-                    detail: format!("gagal: {e}"),
-                });
-                if let Some(ref tx) = tx {
-                    let _ = tx.send(UiEvent::Status(format!("MCP {server} gagal: {e}")));
-                }
-            }
-        }
-    }
-    if !mcp_statuses.is_empty() {
-        if let Some(ref tx) = tx {
-            let _ = tx.send(UiEvent::McpStatus(mcp_statuses));
         }
     }
     let base_tools = tools.clone();
@@ -541,7 +510,6 @@ jangan menjalankan perintah shell. Rancang langkah lalu jelaskan rencananya.",
                         let _ = tx.send(UiEvent::Status(format!("subagent: {description}")));
                     }
 
-                    let no_mcp = std::collections::HashMap::new();
                     let nested = Box::pin(run_agent(
                         sub_prompt,
                         Some(provider.name()),
@@ -552,7 +520,7 @@ jangan menjalankan perintah shell. Rancang langkah lalu jelaskan rencananya.",
                         None,
                         PermissionMode::Breeze,
                         AgentMode::Plan,
-                        &no_mcp,
+                        None,
                         depth + 1,
                     ))
                     .await;
@@ -638,48 +606,57 @@ jangan menjalankan perintah shell. Rancang langkah lalu jelaskan rencananya.",
 
                     let out = if allowed {
                         let args = tool_call.arguments.clone();
-                        let result = match mcp_clients.get_mut(&server) {
-                            Some(c) => match kind {
-                                McpKind::Tool(name) => c.call(&name, args.clone()).await,
-                                McpKind::ResourcesList => c.resources_list().await,
-                                McpKind::ResourceRead => match args.get("uri").and_then(|v| v.as_str()) {
-                                    Some(uri) => c.resource_read(uri).await,
-                                    None => Err(anyhow::anyhow!("'uri' diperlukan")),
-                                },
-                                McpKind::PromptsList => c.prompts_list().await,
-                                McpKind::PromptGet => match args.get("name").and_then(|v| v.as_str()) {
-                                    Some(name) => {
-                                        let a = args.get("arguments").cloned().unwrap_or(serde_json::json!({}));
-                                        c.prompt_get(name, a).await
-                                    }
-                                    None => Err(anyhow::anyhow!("'name' diperlukan")),
-                                },
-                            },
-                            None => Err(anyhow::anyhow!("Server MCP {server} tidak tersedia")),
-                        };
+                        let mut refreshed = false;
+                        let result = match mcp {
+                            Some(mcp) => {
+                                let mut mgr = mcp.lock().await;
+                                let result = match mgr.clients.get_mut(&server) {
+                                    Some(c) => match kind {
+                                        McpKind::Tool(name) => c.call(&name, args.clone()).await,
+                                        McpKind::ResourcesList => c.resources_list().await,
+                                        McpKind::ResourceRead => match args.get("uri").and_then(|v| v.as_str()) {
+                                            Some(uri) => c.resource_read(uri).await,
+                                            None => Err(anyhow::anyhow!("'uri' diperlukan")),
+                                        },
+                                        McpKind::PromptsList => c.prompts_list().await,
+                                        McpKind::PromptGet => match args.get("name").and_then(|v| v.as_str()) {
+                                            Some(name) => {
+                                                let a = args.get("arguments").cloned().unwrap_or(serde_json::json!({}));
+                                                c.prompt_get(name, a).await
+                                            }
+                                            None => Err(anyhow::anyhow!("'name' diperlukan")),
+                                        },
+                                    },
+                                    None => Err(anyhow::anyhow!("Server MCP {server} tidak tersedia")),
+                                };
 
-                        // Server bisa mengirim notifications/*/list_changed selama
-                        // permintaan; ambil ulang daftar tool bila ditandai.
-                        if let Some(c) = mcp_clients.get_mut(&server) {
-                            if c.dirty() {
-                                c.clear_dirty();
-                                if c.refresh_tools().await.is_ok() {
+                                // Server bisa mengirim notifications/*/list_changed.
+                                if let Some(c) = mgr.clients.get_mut(&server) {
+                                    if c.dirty() {
+                                        c.clear_dirty();
+                                        refreshed = c.refresh_tools().await.is_ok();
+                                    }
+                                }
+                                if refreshed {
                                     mcp_owner.clear();
                                     mcp_tools.clear();
-                                    for (srv, cl) in &mcp_clients {
+                                    for (srv, cl) in &mgr.clients {
                                         for (name, kind, tool) in mcp_tool_specs(srv, cl) {
                                             mcp_owner.insert(name, (srv.clone(), kind));
                                             mcp_tools.push(tool);
                                         }
                                     }
-                                    tools = base_tools.clone();
-                                    if mode == AgentMode::Build {
-                                        tools.extend(mcp_tools.clone());
-                                    }
                                 }
+                                result
+                            }
+                            None => Err(anyhow::anyhow!("Server MCP {server} tidak tersedia")),
+                        };
+                        if refreshed {
+                            tools = base_tools.clone();
+                            if mode == AgentMode::Build {
+                                tools.extend(mcp_tools.clone());
                             }
                         }
-
                         match result {
                             Ok(text) => text,
                             Err(e) => format!("MCP error: {e}"),
@@ -1006,7 +983,7 @@ mod tests {
             None,
             PermissionMode::Breeze,
             AgentMode::Build,
-            &std::collections::HashMap::new(),
+            None,
             0,
         )
         .await
@@ -1262,7 +1239,7 @@ mod tests {
             None,
             PermissionMode::Breeze,
             AgentMode::Build,
-            &std::collections::HashMap::new(),
+            None,
             0,
         )
         .await
@@ -1296,7 +1273,7 @@ mod tests {
             None,
             PermissionMode::Breeze,
             AgentMode::Build,
-            &std::collections::HashMap::new(),
+            None,
             0,
         )
         .await
@@ -1359,7 +1336,7 @@ mod tests {
             None,
             PermissionMode::Breeze,
             AgentMode::Plan,
-            &std::collections::HashMap::new(),
+            None,
             0,
         )
         .await
@@ -1389,7 +1366,7 @@ mod tests {
             None,
             PermissionMode::Breeze,
             AgentMode::Build,
-            &std::collections::HashMap::new(),
+            None,
             0,
         )
         .await
@@ -1420,7 +1397,7 @@ mod tests {
             None,
             PermissionMode::Hurricane,
             AgentMode::Build,
-            &std::collections::HashMap::new(),
+            None,
             0,
         )
         .await
@@ -1475,7 +1452,7 @@ mod tests {
             None,
             PermissionMode::Breeze,
             AgentMode::Build,
-            &std::collections::HashMap::new(),
+            None,
             0,
         )
             .await

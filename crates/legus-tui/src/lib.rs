@@ -398,6 +398,8 @@ struct App {
     queued: VecDeque<String>,
     /// Status MCP terakhir dari pemeriksaan saat agent berjalan.
     mcp_status: Vec<(String, String)>,
+    /// Klien MCP yang hidup selama aplikasi (dinyalakan saat TUI mulai).
+    mcp: Arc<tokio::sync::Mutex<legus_runtime::mcp::McpManager>>,
     /// Sidebar sesi di kiri.
     sidebar: bool,
     accent_idx: usize,
@@ -448,6 +450,7 @@ impl App {
             run_session: None,
             queued: VecDeque::new(),
             mcp_status: Vec::new(),
+            mcp: Arc::new(tokio::sync::Mutex::new(legus_runtime::mcp::McpManager::default())),
             sidebar: true,
             accent_idx: 0,
             sessions: Vec::new(),
@@ -1135,7 +1138,7 @@ fn mcp_state_from(mut servers: std::collections::HashMap<String, legus_config::M
                     format!("stdio  {command} {args}")
                 }
             };
-            (name, transport, "belum diperiksa".to_string())
+            (name, transport, "memeriksa…".to_string())
         })
         .collect();
     items.sort_by(|a, b| a.0.cmp(&b.0));
@@ -2013,6 +2016,19 @@ async fn run_inner(
 
     let (tx, mut rx) = mpsc::unbounded_channel::<UiEvent>();
 
+    // Server MCP dinyalakan sekali saat TUI mulai, lalu dipakai ulang untuk
+    // semua prompt (seperti opencode / Claude Code).
+    let mcp_servers = legus_config::load_mcp_servers().unwrap_or_default();
+    if !mcp_servers.is_empty() {
+        let mcp = app.mcp.clone();
+        let tx2 = tx.clone();
+        tokio::spawn(async move {
+            let mut mgr = mcp.lock().await;
+            let statuses = mgr.start_all(&mcp_servers).await;
+            let _ = tx2.send(UiEvent::McpStatus(statuses));
+        });
+    }
+
     loop {
         app.tick = app.tick.wrapping_add(1);
         render(&mut app, terminal)?;
@@ -2524,7 +2540,7 @@ fn send_prompt(
     let provider = app.provider.clone();
     let mode = app.mode;
     let perms = app.perms;
-    let mcp_servers = legus_config::load_mcp_servers().unwrap_or_default();
+    let mcp = app.mcp.clone();
 
     app.task = Some(tokio::spawn(async move {
         match run_agent(
@@ -2537,7 +2553,7 @@ fn send_prompt(
             Some(tx2.clone()),
             perms,
             mode,
-            &mcp_servers,
+            Some(&mcp),
             0,
         )
         .await
@@ -2616,7 +2632,7 @@ mod tests {
         let st = mcp_state_from(map);
         assert_eq!(st.items[0].0, "alpha");
         assert_eq!(st.items[0].1, "http  https://x/mcp");
-        assert_eq!(st.items[0].2, "belum diperiksa");
+        assert_eq!(st.items[0].2, "memeriksa…");
         assert_eq!(st.items[1].0, "zeta");
         assert_eq!(st.items[1].1, "stdio  npx -y srv");
     }

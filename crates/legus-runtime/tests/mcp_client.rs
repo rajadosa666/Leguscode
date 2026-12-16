@@ -3,8 +3,8 @@
 use async_trait::async_trait;
 use legus_config::McpServerConfig;
 use legus_provider::{Completion, DeltaFn, Message, Provider, ProviderRegistry, Tool, ToolCall};
-use legus_runtime::mcp::McpClient;
-use legus_runtime::{run_agent, AgentMode, PermissionMode, UiEvent};
+use legus_runtime::mcp::{McpClient, McpManager};
+use legus_runtime::{run_agent, AgentMode, PermissionMode};
 use serde_json::json;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -92,7 +92,14 @@ async fn test_mcp_tool_through_agent_loop() {
     let mut servers = HashMap::new();
     servers.insert("fake".to_string(), fake_server());
 
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    // Server dinyalakan sekali, seperti TUI saat start.
+    let mcp = std::sync::Arc::new(tokio::sync::Mutex::new(McpManager::default()));
+    let statuses = mcp.lock().await.start_all(&servers).await;
+    assert!(
+        statuses.iter().any(|s| s.name == "fake" && s.detail.starts_with("ok")),
+        "status MCP harus ok"
+    );
+
     let (text, _all, _usage) = run_agent(
         "pakai mcp",
         Some("mcpmock"),
@@ -100,28 +107,16 @@ async fn test_mcp_tool_through_agent_loop() {
         &config,
         Vec::new(),
         &tools,
-        Some(tx),
+        None,
         PermissionMode::Hurricane, // tanpa UI: izin MCP otomatis
         AgentMode::Build,
-        &servers,
+        Some(&mcp),
         0,
     )
     .await
     .unwrap();
 
     assert_eq!(text, "dari mcp");
-
-    // Status MCP harus dilaporkan untuk ditampilkan TUI.
-    let mut saw_status = false;
-    while let Ok(ev) = rx.try_recv() {
-        if let UiEvent::McpStatus(list) = ev {
-            if list.iter().any(|s| s.name == "fake" && s.detail.starts_with("ok"))
-            {
-                saw_status = true;
-            }
-        }
-    }
-    assert!(saw_status, "run_agent harus mengirim status MCP");
 }
 
 fn full_server() -> McpServerConfig {

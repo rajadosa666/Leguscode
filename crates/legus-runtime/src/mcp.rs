@@ -494,6 +494,45 @@ impl McpClient {
     }
 }
 
+/// Kumpulan klien MCP yang hidup selama aplikasi berjalan.
+#[derive(Default)]
+pub struct McpManager {
+    pub(crate) clients: HashMap<String, McpClient>,
+}
+
+impl McpManager {
+    /// Jalankan semua server, kembalikan status per server.
+    pub async fn start_all(
+        &mut self,
+        servers: &HashMap<String, McpServerConfig>,
+    ) -> Vec<crate::McpServerStatus> {
+        let mut out = Vec::new();
+        for (name, cfg) in servers {
+            match McpClient::start(name, cfg).await {
+                Ok(client) => {
+                    let mut detail = format!("ok · {} tool", client.tools().len());
+                    if client.supports_resources() {
+                        detail.push_str(" · res");
+                    }
+                    if client.supports_prompts() {
+                        detail.push_str(" · prm");
+                    }
+                    out.push(crate::McpServerStatus {
+                        name: name.clone(),
+                        detail,
+                    });
+                    self.clients.insert(name.clone(), client);
+                }
+                Err(e) => out.push(crate::McpServerStatus {
+                    name: name.clone(),
+                    detail: format!("gagal: {e}"),
+                }),
+            }
+        }
+        out
+    }
+}
+
 /// Gabungkan blok `content` bertipe text menjadi satu string.
 fn extract_text(result: &Value) -> String {
     let mut out = String::new();
