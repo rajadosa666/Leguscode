@@ -212,7 +212,7 @@ fn project_rules_from(root: &Path, global: Option<&Path>) -> String {
         if text.is_empty() {
             continue;
         }
-        out.push_str(&format!("\n\n=== ATURAN ({}) ===\n", path.display()));
+        out.push_str(&format!("\n\n=== ATURAN PROYEK ({}) ===\n", path.display()));
         out.push_str(&ringkas(text, 4000));
         out.push_str(&imports(&path, text));
     }
