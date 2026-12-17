@@ -8,7 +8,7 @@ pub type LspPool =
 use anyhow::{Context, Result};
 use legus_config::{AppConfig, RuleAction};
 use serde_json::Value;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use legus_provider::{DeltaFn, Message, Provider, ProviderRegistry, Tool, ToolFunction, Usage};
 use legus_tools::ToolRegistry;
 use tokio::sync::mpsc;
@@ -170,21 +170,82 @@ fn expand_mentions(prompt: &str) -> String {
 fn system_prompt() -> String {
     let mut prompt = SYSTEM_PROMPT.to_string();
     prompt.push_str(&platform_hint());
-    for name in ["AGENTS.md", "AGENT.md"] {
-        if let Ok(extra) = std::fs::read_to_string(name) {
-            let extra = extra.trim();
-            if !extra.is_empty() {
-                prompt.push_str("\n\n=== ATURAN PROYEK (");
-                prompt.push_str(name);
-                prompt.push_str(") ===\n");
-                // Batasi agar tidak membanjiri context window.
-                let limited: String = extra.chars().take(4000).collect();
-                prompt.push_str(&limited);
-                break;
-            }
+    prompt.push_str(&project_rules());
+    prompt
+}
+
+/// Aturan proyek: AGENTS.md global, lalu dari akar folder sampai cwd.
+///
+/// Cwd dibaca terakhir supaya aturan paling dekat menang. Baris `@import path`
+/// diambil relatif terhadap berkas pemiliknya, maksimal lima berkas.
+fn project_rules() -> String {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf());
+    let global = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(|home| PathBuf::from(home).join(".config/legus/AGENTS.md"));
+    project_rules_from(&cwd, global.as_deref())
+}
+
+fn project_rules_from(root: &Path, global: Option<&Path>) -> String {
+    let mut files: Vec<PathBuf> = Vec::new();
+    if let Some(path) = global {
+        files.push(path.to_path_buf());
+    }
+
+    let mut dirs: Vec<PathBuf> = root.ancestors().map(|p| p.to_path_buf()).collect();
+    dirs.reverse();
+    for dir in dirs {
+        let current = dir.join("AGENTS.md");
+        if current.exists() {
+            files.push(current);
+        } else if dir.join("AGENT.md").exists() {
+            files.push(dir.join("AGENT.md"));
         }
     }
-    prompt
+
+    let mut out = String::new();
+    for path in files {
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let text = text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        out.push_str(&format!("\n\n=== ATURAN ({}) ===\n", path.display()));
+        out.push_str(&ringkas(text, 4000));
+        out.push_str(&imports(&path, text));
+    }
+    out
+}
+
+fn imports(owner: &Path, text: &str) -> String {
+    let base = owner.parent().unwrap_or(Path::new("."));
+    let mut out = String::new();
+    let mut count = 0;
+    for line in text.lines() {
+        let Some(rel) = line.trim().strip_prefix("@import ") else {
+            continue;
+        };
+        if count >= 5 {
+            break;
+        }
+        let path = base.join(rel.trim());
+        let Ok(extra) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let extra = extra.trim();
+        if extra.is_empty() {
+            continue;
+        }
+        out.push_str(&format!(
+            "\n\n--- import {} ---\n{}",
+            path.display(),
+            ringkas(extra, 4000)
+        ));
+        count += 1;
+    }
+    out
 }
 
 /// True bila subperintah git mengubah repo (bukan sekadar membaca).
@@ -1607,5 +1668,26 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("batas maksimum 3"));
+    }
+
+    #[test]
+    fn test_project_rules_reads_hierarchy_and_imports() {
+        let base = std::env::temp_dir().join(format!("legus_rules_{}", std::process::id()));
+        let sub = base.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(base.join("AGENTS.md"), "aturan akar").unwrap();
+        std::fs::write(sub.join("AGENTS.md"), "aturan sub\n@import extra.md").unwrap();
+        std::fs::write(sub.join("extra.md"), "aturan import").unwrap();
+
+        let out = project_rules_from(&sub, None);
+        assert!(out.contains("aturan akar"));
+        assert!(out.contains("aturan sub"));
+        assert!(out.contains("aturan import"), "@import dibaca");
+        assert!(
+            out.find("aturan akar").unwrap() < out.find("aturan sub").unwrap(),
+            "aturan paling dekat ditulis terakhir"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

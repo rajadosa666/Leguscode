@@ -11,7 +11,8 @@ CLI agent coding berbahasa Rust. Satu agent loop, banyak provider LLM.
 - `bash` butuh izin: `--allow-shell` di CLI, atau tekan `y` di TUI
 - Path tool dibatasi ke direktori kerja; path absolut dan `..` ditolak
 - Retry otomatis 3x untuk rate limit dan error sementara provider
-- `AGENTS.md` di direktori kerja dibaca sebagai aturan proyek
+- `AGENTS.md` dibaca dari akar folder sampai direktori kerja, plus
+  `~/.config/legus/AGENTS.md`; `@import berkas.md` menambahkan berkas lain
 - Preview diff setelah tulis/edit, dan `legus undo` untuk membatalkan
 - `@file` menyisipkan isi berkas langsung ke prompt
 - Hitung token (dan biaya bila `price_in`/`price_out` diisi)
