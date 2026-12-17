@@ -16,6 +16,7 @@ jobs:
     # Default GITHUB_TOKEN read-only: dorong tag butuh izin tulis.
     permissions:
       contents: write
+      actions: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -39,3 +40,10 @@ jobs:
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git tag -a "v${{ inputs.version }}" -m "Rilis v${{ inputs.version }}"
           git push origin "v${{ inputs.version }}"
+
+      # Tag yang didorong GITHUB_TOKEN tidak memicu workflow push, jadi rilis
+      # npm dipanggil langsung.
+      - name: Picu rilis npm
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run npm-release.yml --ref "v${{ inputs.version }}"

@@ -6,6 +6,8 @@ on:
   push:
     tags:
       - "v*"
+  # Dipakai workflow Tag rilis: tag yang didorong bot tidak memicu push event.
+  workflow_dispatch:
 
 jobs:
   build-windows:
