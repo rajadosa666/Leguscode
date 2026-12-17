@@ -846,7 +846,6 @@ fn run_bash(args: Value, _allow_outside: bool) -> Result<ToolResult> {
     // kapasitas pipe (~64 KB) membuat child berhenti menulis dan terlihat hang.
     fn drain<R: std::io::Read + Send + 'static>(src: R) -> std::thread::JoinHandle<Vec<u8>> {
         std::thread::spawn(move || {
-            use std::io::Read;
             let mut src = src;
             let mut keep: Vec<u8> = Vec::new();
             let mut chunk = [0u8; 8192];

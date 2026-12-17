@@ -387,8 +387,13 @@ fn url_allowed(url: &str) -> bool {
         return false;
     }
     match host.parse::<std::net::IpAddr>() {
-        Ok(ip) => {
+        Ok(std::net::IpAddr::V4(ip)) => {
             !(ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified())
+        }
+        Ok(std::net::IpAddr::V6(ip)) => {
+            // fc00::/7 adalah alamat lokal unik (setara IP privat).
+            let first = ip.segments()[0];
+            !(ip.is_loopback() || ip.is_unspecified() || (first & 0xfe00) == 0xfc00)
         }
         Err(_) => true,
     }
