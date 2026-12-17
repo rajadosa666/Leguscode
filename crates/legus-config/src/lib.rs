@@ -241,6 +241,42 @@ pub fn load_custom_commands_from(dir: &std::path::Path) -> Vec<CustomCommand> {
     out
 }
 
+/// Perintah shell yang dijalankan pada titik tertentu agent loop.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Hooks {
+    /// Sebelum tool; exit code 2 menolak panggilan.
+    #[serde(default)]
+    pub pretool: Vec<String>,
+    /// Setelah tool; outputnya ditempel ke hasil tool.
+    #[serde(default)]
+    pub posttool: Vec<String>,
+    /// Setelah agen selesai menjawab.
+    #[serde(default)]
+    pub stop: Vec<String>,
+}
+
+/// Muat `hooks` dari `legus.json`.
+pub fn load_hooks() -> Hooks {
+    load_hooks_from(std::path::Path::new(CONFIG_FILE))
+}
+
+/// Versi dengan jalur eksplisit (dipakai pengujian).
+pub fn load_hooks_from(path: &std::path::Path) -> Hooks {
+    #[derive(Deserialize)]
+    struct Root {
+        #[serde(default)]
+        hooks: Hooks,
+    }
+
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Hooks::default();
+    };
+    match serde_json::from_str::<Root>(&text) {
+        Ok(root) => root.hooks,
+        Err(_) => Hooks::default(),
+    }
+}
+
 /// Konfigurasi keseluruhan Legus, dibaca dari berkas JSON dan/atau environment variable.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
@@ -617,6 +653,23 @@ mod tests {
             decide_rule(&rules, "mcp:context7", ""),
             Some((RuleAction::Allow, "mcp:context7"))
         );
+    }
+
+    #[test]
+    fn test_load_hooks() {
+        let path = std::env::temp_dir().join(format!("legus_hooks_{}.json", std::process::id()));
+        std::fs::write(
+            &path,
+            r#"{"hooks":{"pretool":["exit 2"],"stop":["echo selesai"]}}"#,
+        )
+        .unwrap();
+
+        let hooks = load_hooks_from(&path);
+        assert_eq!(hooks.pretool, vec!["exit 2".to_string()]);
+        assert!(hooks.posttool.is_empty());
+        assert_eq!(hooks.stop.len(), 1);
+
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

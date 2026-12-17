@@ -5,7 +5,7 @@ CLI agent coding berbahasa Rust. Satu agent loop, banyak provider LLM.
 ## Fitur
 
 - Agent loop: prompt, LLM, tool, ulangi sampai jawaban final
-- Tool bawaan: `read`, `write`, `edit`, `ls`, `grep` (rekursif), `glob`, `git`, `bash`, `todo`, `logs`
+- Tool bawaan: `read`, `write`, `edit`, `ls`, `grep` (rekursif), `glob`, `git`, `bash`, `todo`, `logs`, `webfetch`
 - `edit` toleran indentasi: tidak perlu menyalin spasi dengan tepat
 - `git` dibatasi pada status/diff/log/show/add/commit/branch/rev-parse
 - `bash` butuh izin di preset breeze/gale; jawab `y`/`n` di TUI, `hurricane` melewati
@@ -131,6 +131,26 @@ tool LSP menjawab bahwa server belum diatur. Riwayat diringkas otomatis saat pem
 atas preset: `allow` melewati pertanyaan, `deny` menolak tanpa bertanya. Izin
 yang disetujui diingat selama satu permintaan berjalan untuk kunci aturan yang
 sama, jadi perintah berulang tidak ditanya lagi.
+
+`hooks` opsional: perintah shell untuk `pretool`, `posttool`, dan `stop`.
+Hook menerima env `LEGUS_TOOL` dan `LEGUS_ARGS` (JSON); exit code 2 dari
+`pretool` menolak panggilan tool, `posttool` menempelkan outputnya ke hasil
+tool, dan `stop` berjalan setelah jawaban final.
+
+```json
+{
+  "hooks": {
+    "pretool": ["echo \"$LEGUS_TOOL\""],
+    "posttool": ["cargo fmt --quiet"],
+    "stop": ["echo selesai"]
+  }
+}
+```
+
+Tool `webfetch` mengambil halaman http(s) publik (localhost, `.local`, dan IP
+privat ditolak), maksimal 200 KB. Perintah `bash` dijalankan tanpa variabel env
+yang namanya mengandung KEY/TOKEN/SECRET/PASSWORD/CREDENTIAL; batas path hanya
+berlaku untuk tool berkas, bukan untuk shell.
 
 ```json
 {

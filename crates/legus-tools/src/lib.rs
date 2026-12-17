@@ -641,6 +641,23 @@ fn bg_processes() -> &'static std::sync::Mutex<std::collections::HashMap<u32, Bg
     MAP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
+/// True bila nama env kemungkinan berisi kredensial.
+fn sensitive_env(key: &str) -> bool {
+    let k = key.to_ascii_uppercase();
+    ["KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL"]
+        .iter()
+        .any(|needle| k.contains(needle))
+}
+
+/// Buang variabel env sensitif agar perintah shell tidak melihat kredensial.
+fn scrub_env(cmd: &mut std::process::Command) {
+    for (key, _) in std::env::vars() {
+        if sensitive_env(&key) {
+            cmd.env_remove(&key);
+        }
+    }
+}
+
 /// Jalankan perintah di latar, output ke berkas log, kembalikan pid.
 fn run_bash_background(command: &str) -> Result<ToolResult> {
     use std::process::Stdio;
@@ -655,12 +672,14 @@ fn run_bash_background(command: &str) -> Result<ToolResult> {
     let file = std::fs::File::create(&log)?;
     let file_err = file.try_clone()?;
 
-    let child = std::process::Command::new(shell)
-        .arg(flag)
+    let mut bg = std::process::Command::new(shell);
+    bg.arg(flag)
         .arg(command)
         .stdout(Stdio::from(file))
         .stderr(Stdio::from(file_err))
-        .stdin(Stdio::null())
+        .stdin(Stdio::null());
+    scrub_env(&mut bg);
+    let child = bg
         .spawn()
         .map_err(|e| anyhow::anyhow!("Gagal menjalankan perintah latar: {e}"))?;
 
@@ -813,11 +832,13 @@ fn run_bash(args: Value, _allow_outside: bool) -> Result<ToolResult> {
     CANCEL.store(false, std::sync::atomic::Ordering::SeqCst);
 
     let (shell, flag) = shell_command();
-    let mut child = std::process::Command::new(shell)
-        .arg(flag)
+    let mut cmd = std::process::Command::new(shell);
+    cmd.arg(flag)
         .arg(command)
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    scrub_env(&mut cmd);
+    let mut child = cmd
         .spawn()
         .map_err(|e| anyhow::anyhow!("Gagal menjalankan perintah: {e}"))?;
 
@@ -1213,6 +1234,25 @@ pub fn default_tools() -> ToolRegistry {
         Box::new(todo_tool),
     );
 
+    registry.register(
+        ToolDef {
+            name: "webfetch".to_string(),
+            description: "Ambil isi halaman web publik dan kembalikan teksnya".to_string(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string", "description": "URL http atau https" }
+                },
+                "required": ["url"]
+            }),
+        },
+        Box::new(|_, _| {
+            Err(anyhow::anyhow!(
+                "tool webfetch dijalankan oleh agent runtime"
+            ))
+        }),
+    );
+
     registry
 }
 
@@ -1532,6 +1572,15 @@ mod tests {
     fn test_todo_rejects_empty_text() {
         let r = todo_tool(serde_json::json!({"items": [{"text": "  "}]}), false);
         assert!(r.is_err());
+    }
+
+    #[test]
+    fn test_sensitive_env_names() {
+        assert!(sensitive_env("OPENAI_API_KEY"));
+        assert!(sensitive_env("GH_TOKEN"));
+        assert!(sensitive_env("db_password"));
+        assert!(!sensitive_env("PATH"));
+        assert!(!sensitive_env("HOME"));
     }
 
     #[test]

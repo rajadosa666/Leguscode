@@ -57,6 +57,7 @@ impl AgentMode {
                     | "glob"
                     | "git"
                     | "todo"
+                    | "webfetch"
                     | "definition"
                     | "references"
                     | "diagnostics"
@@ -318,6 +319,100 @@ where
     }
 }
 
+/// Jalankan satu hook shell; kembalikan (exit code, output gabungan).
+fn run_hook(command: &str, tool: &str, args: &Value) -> (i32, String) {
+    const HOOK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+    let (shell, flag) = legus_tools::shell_command();
+    let mut cmd = std::process::Command::new(shell);
+    cmd.arg(flag)
+        .arg(command)
+        .env("LEGUS_TOOL", tool)
+        .env("LEGUS_ARGS", serde_json::to_string(args).unwrap_or_default())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+
+    let Ok(mut child) = cmd.spawn() else {
+        return (-1, String::new());
+    };
+
+    let deadline = std::time::Instant::now() + HOOK_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let code = status.code().unwrap_or(-1);
+                let out = child
+                    .wait_with_output()
+                    .map(|o| {
+                        let mut text = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                        let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                        if !err.is_empty() {
+                            if !text.is_empty() {
+                                text.push('\n');
+                            }
+                            text.push_str(&err);
+                        }
+                        text
+                    })
+                    .unwrap_or_default();
+                return (code, out);
+            }
+            Ok(None) => {}
+            Err(_) => return (-1, String::new()),
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            return (-1, "hook melewati batas waktu".to_string());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// True bila URL http(s) dan host-nya bukan lokal atau privat.
+fn url_allowed(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let host = host.to_ascii_lowercase();
+    if matches!(host.as_str(), "localhost" | "::1")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+    {
+        return false;
+    }
+    match host.parse::<std::net::IpAddr>() {
+        Ok(ip) => {
+            !(ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified())
+        }
+        Err(_) => true,
+    }
+}
+
+/// Ambil isi URL publik, dipotong 200 KB.
+async fn fetch_url(url: &str) -> Result<String> {
+    if !url_allowed(url) {
+        return Err(anyhow::anyhow!(
+            "URL harus http(s) dan bukan host lokal atau privat"
+        ));
+    }
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .build()?;
+    let resp = client.get(url).send().await?;
+    if !resp.status().is_success() {
+        return Err(anyhow::anyhow!("status {}", resp.status()));
+    }
+    let bytes = resp.bytes().await?;
+    let cut = bytes.len().min(200_000);
+    Ok(String::from_utf8_lossy(&bytes[..cut]).to_string())
+}
+
 /// Jalankan tool LSP (`definition`, `references`, `diagnostics`) dengan
 /// server per bahasa yang dijalankan malas dan disimpan di `clients`.
 #[allow(clippy::too_many_arguments)]
@@ -548,6 +643,8 @@ jangan menjalankan perintah shell. Rancang langkah lalu jelaskan rencananya.",
 
     // Aturan `permission` dari legus.json; kosong berarti ikut preset.
     let rules = legus_config::load_permission_rules().unwrap_or_default();
+    // Hook shell dari legus.json; kosong berarti tidak ada.
+    let hooks = legus_config::load_hooks();
     // Ingat izin per kunci aturan selama satu permintaan berjalan.
     let mut rule_approved: std::collections::HashSet<String> = std::collections::HashSet::new();
 
@@ -671,6 +768,34 @@ jangan menjalankan perintah shell. Rancang langkah lalu jelaskan rencananya.",
             all_messages.push(assistant_msg);
 
             for tool_call in tool_calls {
+                // Hook pretool: exit code 2 menolak panggilan tool ini.
+                let mut hook_denied = false;
+                for hook in &hooks.pretool {
+                    let (code, out) = run_hook(hook, &tool_call.name, &tool_call.arguments);
+                    if code != 2 {
+                        continue;
+                    }
+                    let msg = if out.is_empty() {
+                        format!("Ditolak hook: {hook}")
+                    } else {
+                        format!("Ditolak hook: {out}")
+                    };
+                    all_messages.push(Message::tool(&tool_call.id, &msg));
+                    if let Some(ref tx) = tx {
+                        let _ = tx.send(UiEvent::AssistantText(format!(
+                            "\n[Tool: {}]\n{msg}\n",
+                            tool_call.name
+                        )));
+                    } else {
+                        eprintln!("[Tool: {}]\n{msg}", tool_call.name);
+                    }
+                    hook_denied = true;
+                    break;
+                }
+                if hook_denied {
+                    continue;
+                }
+
                 // Subagent dijalankan langsung oleh runtime, bukan registry.
                 if tool_call.name == "task" {
                     let description = tool_call
@@ -779,6 +904,29 @@ jangan menjalankan perintah shell. Rancang langkah lalu jelaskan rencananya.",
                         )));
                     } else {
                         eprintln!("[Tool: {}]\n{}\n", tool_call.name, ringkas(&out, 400));
+                    }
+                    continue;
+                }
+
+                // Tool webfetch dijalankan runtime karena butuh HTTP client.
+                if tool_call.name == "webfetch" {
+                    let url = tool_call
+                        .arguments
+                        .get("url")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let out = match fetch_url(url).await {
+                        Ok(text) => text,
+                        Err(e) => format!("Webfetch: {e}"),
+                    };
+                    all_messages.push(Message::tool(&tool_call.id, &out));
+                    if let Some(ref tx) = tx {
+                        let _ = tx.send(UiEvent::AssistantText(format!(
+                            "\n[Tool: webfetch]\n{}\n",
+                            ringkas(&out, 400)
+                        )));
+                    } else {
+                        eprintln!("[Tool: webfetch]\n{}", ringkas(&out, 400));
                     }
                     continue;
                 }
@@ -986,10 +1134,19 @@ jangan menjalankan perintah shell. Rancang langkah lalu jelaskan rencananya.",
                     other => other,
                 };
 
-                let result_str = match result {
+                let mut result_str = match result {
                     Ok(r) => r.output,
                     Err(e) => format!("Error: {e}"),
                 };
+
+                // Hook posttool: outputnya ditempel ke hasil tool.
+                for hook in &hooks.posttool {
+                    let (code, out) = run_hook(hook, &tool_call.name, &tool_call.arguments);
+                    if !out.is_empty() {
+                        let label = if code == 0 { "hook" } else { "hook gagal" };
+                        result_str.push_str(&format!("\n[{label}] {out}"));
+                    }
+                }
 
                 all_messages.push(Message::tool(&tool_call.id, &result_str));
 
@@ -1010,6 +1167,14 @@ jangan menjalankan perintah shell. Rancang langkah lalu jelaskan rencananya.",
         // Tidak ada tool call: ini jawaban final.
         if let Some(text) = &completion.text {
             all_messages.push(Message::assistant(text));
+            for hook in &hooks.stop {
+                let (code, out) = run_hook(hook, "stop", &Value::Null);
+                if code != 0 && !out.is_empty() {
+                    if let Some(ref tx) = tx {
+                        let _ = tx.send(UiEvent::Status(format!("hook stop: {out}")));
+                    }
+                }
+            }
             return Ok((text.clone(), all_messages, total_usage));
         }
 
@@ -1783,5 +1948,24 @@ mod tests {
             .any(|m| m.content.contains("Ringkasan percakapan sebelumnya")));
         assert!(out.iter().any(|m| m.content.contains("ringkasan kerja")));
         assert!(out.len() < 20, "riwayat harus menyusut");
+    }
+
+    #[test]
+    fn test_url_allowed_rejects_local_and_private() {
+        assert!(url_allowed("https://example.com/a"));
+        assert!(!url_allowed("http://localhost:3000"));
+        assert!(!url_allowed("http://127.0.0.1/x"));
+        assert!(!url_allowed("http://192.168.1.2/x"));
+        assert!(!url_allowed("http://10.0.0.5/"));
+        assert!(!url_allowed("ftp://example.com"));
+        assert!(!url_allowed("file:///etc/passwd"));
+    }
+
+    #[test]
+    fn test_run_hook_exit_codes() {
+        let (code, _) = run_hook("exit 2", "bash", &Value::Null);
+        assert_eq!(code, 2, "hook menolak lewat exit code 2");
+        let (code, _) = run_hook("exit 0", "bash", &Value::Null);
+        assert_eq!(code, 0);
     }
 }
