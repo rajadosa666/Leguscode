@@ -719,6 +719,57 @@ fn background_logs(args: Value, _allow_outside: bool) -> Result<ToolResult> {
     })
 }
 
+/// Berkas daftar tugas per proyek.
+const TODO_FILE: &str = ".legus/todos.json";
+
+/// Ganti seluruh daftar tugas dan kembalikan ringkasannya.
+fn todo_tool(args: Value, _allow_outside: bool) -> Result<ToolResult> {
+    let items = args
+        .get("items")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| anyhow::anyhow!("'items' (array) diperlukan untuk tool todo"))?;
+
+    let mut saved: Vec<Value> = Vec::new();
+    for (i, item) in items.iter().enumerate() {
+        let text = item
+            .get("text")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        if text.is_empty() {
+            return Err(anyhow::anyhow!("item {} tidak punya teks", i + 1));
+        }
+        let status = item.get("status").and_then(|v| v.as_str()).unwrap_or("todo");
+        if !matches!(status, "todo" | "doing" | "done") {
+            return Err(anyhow::anyhow!("status '{status}' tidak dikenal"));
+        }
+        saved.push(serde_json::json!({ "text": text, "status": status }));
+    }
+
+    if let Some(parent) = std::path::Path::new(TODO_FILE).parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let body = format!("{}\n", serde_json::to_string_pretty(&saved)?);
+    std::fs::write(TODO_FILE, body)?;
+
+    let mut out = format!("{} tugas disimpan\n", saved.len());
+    for item in &saved {
+        let status = item.get("status").and_then(|v| v.as_str()).unwrap_or("todo");
+        let text = item.get("text").and_then(|v| v.as_str()).unwrap_or("");
+        let mark = match status {
+            "done" => "✓",
+            "doing" => "▶",
+            _ => "·",
+        };
+        out.push_str(&format!("{mark} {text}\n"));
+    }
+
+    Ok(ToolResult {
+        success: true,
+        output: out.trim_end().to_string(),
+    })
+}
+
 /// Batas panjang output yang dikembalikan ke model.
 const BASH_MAX_OUTPUT: usize = 20_000;
 
@@ -1132,6 +1183,36 @@ pub fn default_tools() -> ToolRegistry {
         Box::new(background_logs),
     );
 
+    registry.register(
+        ToolDef {
+            name: "todo".to_string(),
+            description: "Simpan daftar tugas proyek; kirim seluruh daftar setiap kali berubah"
+                .to_string(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "items": {
+                        "type": "array",
+                        "description": "Seluruh daftar tugas",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "text": { "type": "string" },
+                                "status": {
+                                    "type": "string",
+                                    "enum": ["todo", "doing", "done"]
+                                }
+                            },
+                            "required": ["text"]
+                        }
+                    }
+                },
+                "required": ["items"]
+            }),
+        },
+        Box::new(todo_tool),
+    );
+
     registry
 }
 
@@ -1431,6 +1512,26 @@ mod tests {
     fn test_validate_path_allows_current_dir() {
         let result = validate_path(".", false);
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_todo_writes_and_formats() {
+        let r = todo_tool(
+            serde_json::json!({"items": [{"text": "tulis test", "status": "doing"}]}),
+            false,
+        )
+        .unwrap();
+        assert!(r.output.contains("tulis test"));
+
+        let saved = std::fs::read_to_string(".legus/todos.json").unwrap();
+        assert!(saved.contains("doing"));
+        let _ = std::fs::remove_file(".legus/todos.json");
+    }
+
+    #[test]
+    fn test_todo_rejects_empty_text() {
+        let r = todo_tool(serde_json::json!({"items": [{"text": "  "}]}), false);
+        assert!(r.is_err());
     }
 
     #[test]

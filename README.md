@@ -5,15 +5,16 @@ CLI agent coding berbahasa Rust. Satu agent loop, banyak provider LLM.
 ## Fitur
 
 - Agent loop: prompt, LLM, tool, ulangi sampai jawaban final
-- Tool bawaan: `read`, `write`, `edit`, `ls`, `grep` (rekursif), `glob`, `git`, `bash`
+- Tool bawaan: `read`, `write`, `edit`, `ls`, `grep` (rekursif), `glob`, `git`, `bash`, `todo`, `logs`
 - `edit` toleran indentasi: tidak perlu menyalin spasi dengan tepat
 - `git` dibatasi pada status/diff/log/show/add/commit/branch/rev-parse
-- `bash` butuh izin: `--allow-shell` di CLI, atau tekan `y` di TUI
+- `bash` butuh izin di preset breeze/gale; jawab `y`/`n` di TUI, `hurricane` melewati
+- `todo` menyimpan daftar tugas di `.legus/todos.json`; `/todos` menampilkannya
 - Path tool dibatasi ke direktori kerja; path absolut dan `..` ditolak
 - Retry otomatis 3x untuk rate limit dan error sementara provider
 - `AGENTS.md` dibaca dari akar folder sampai direktori kerja, plus
   `~/.config/legus/AGENTS.md`; `@import berkas.md` menambahkan berkas lain
-- Preview diff setelah tulis/edit, dan `legus undo` untuk membatalkan
+- Preview diff setelah tulis/edit, dan `/undo` untuk membatalkan
 - `@file` menyisipkan isi berkas langsung ke prompt
 - Hitung token (dan biaya bila `price_in`/`price_out` diisi)
 - `legus sessions` mengelola riwayat; `--continue` melanjutkan sesi terakhir

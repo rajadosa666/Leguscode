@@ -51,7 +51,15 @@ impl AgentMode {
             AgentMode::Build => true,
             AgentMode::Plan => matches!(
                 tool,
-                "read" | "ls" | "grep" | "glob" | "git" | "definition" | "references" | "diagnostics"
+                "read"
+                    | "ls"
+                    | "grep"
+                    | "glob"
+                    | "git"
+                    | "todo"
+                    | "definition"
+                    | "references"
+                    | "diagnostics"
             ),
         }
     }

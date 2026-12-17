@@ -588,9 +588,10 @@ fn file_candidates() -> Vec<String> {
     out
 }
 
-const COMMANDS: [(&str, &str); 13] = [
+const COMMANDS: [(&str, &str); 14] = [
     ("/help", "daftar perintah dan tombol"),
     ("/init", "buat AGENTS.md dari isi repo"),
+    ("/todos", "daftar tugas dari tool todo"),
     ("/settings", "atur provider, model, dan tampilan"),
     ("/status", "provider, tool, sesi, token"),
     ("/mcp", "daftar server MCP dari legus.json"),
@@ -2611,6 +2612,26 @@ fn run_command(
             Ok(msg) => app.push("info", &msg),
             Err(e) => app.push("info", &e),
         },
+        "/todos" => {
+            let text = std::fs::read_to_string(".legus/todos.json").unwrap_or_default();
+            match serde_json::from_str::<Vec<serde_json::Value>>(&text) {
+                Ok(items) if !items.is_empty() => {
+                    let mut out = String::from("daftar tugas:\n");
+                    for it in items {
+                        let status = it.get("status").and_then(|v| v.as_str()).unwrap_or("?");
+                        let task = it.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                        let mark = match status {
+                            "done" => "✓",
+                            "doing" => "▶",
+                            _ => "·",
+                        };
+                        out.push_str(&format!("  {mark} {task}\n"));
+                    }
+                    app.push("info", out.trim_end());
+                }
+                _ => app.push("info", "belum ada tugas"),
+            }
+        }
         "/undo" => match legus_tools::undo_last() {
             Ok(m) => app.push("info", &m),
             Err(e) => app.push("info", &format!("{e}")),
