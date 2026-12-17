@@ -15,9 +15,8 @@ Tanpa install global:
 npx leguscode --help
 ```
 
-Paket memuat biner **Windows x64** dan **Linux x64**. Rilis `0.1.3` masih hanya
-Windows x64; tag berikutnya memuat keduanya. macOS dan ARM belum didukung lewat
-npm, pasang dari sumber:
+Paket memuat biner **Windows x64** dan **Linux x64**. macOS dan ARM belum
+didukung lewat npm, pasang dari sumber:
 
 ```sh
 cargo install --git https://github.com/rajadosa666/Leguscode --bin legus
