@@ -553,7 +553,7 @@ mod tests {
     fn test_wildcard_match() {
         assert!(wildcard_match("git *", "git commit -m x"));
         assert!(wildcard_match("*", "apa saja"));
-        assert!(wildcard_match("n?pm test", "npm test"));
+        assert!(wildcard_match("n?m test", "npm test"));
         assert!(!wildcard_match("git *", "npm test"));
     }
 
