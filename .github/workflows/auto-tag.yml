@@ -1,0 +1,53 @@
+name: Tag otomatis
+
+# Setelah CI di main hijau: bila versi crate belum punya tag, buat tag dan
+# mulai rilis npm. Menaikkan versi di Cargo.toml berarti merilis.
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches: [main]
+
+jobs:
+  tag:
+    if: github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          fetch-depth: 0
+
+      - name: Baca versi crate
+        id: versi
+        run: |
+          v=$(grep -m1 '^version' crates/legus-cli/Cargo.toml | sed 's/.*"\(.*\)".*/\1/')
+          echo "value=$v" >> "$GITHUB_OUTPUT"
+
+      - name: Cek tag versi ini
+        id: cek
+        run: |
+          if git rev-parse "v${{ steps.versi.outputs.value }}" >/dev/null 2>&1; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Buat dan push tag
+        if: steps.cek.outputs.skip == 'false'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git tag -a "v${{ steps.versi.outputs.value }}" -m "Rilis v${{ steps.versi.outputs.value }}"
+          git push origin "v${{ steps.versi.outputs.value }}"
+
+      # Tag yang didorong GITHUB_TOKEN tidak memicu workflow push, jadi rilis
+      # npm dipanggil langsung.
+      - name: Picu rilis npm
+        if: steps.cek.outputs.skip == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run npm-release.yml --ref "v${{ steps.versi.outputs.value }}"

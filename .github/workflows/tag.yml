@@ -34,6 +34,14 @@ jobs:
             exit 1
           fi
 
+      - name: Cocokkan versi dengan crate
+        run: |
+          src=$(grep -m1 '^version' crates/legus-cli/Cargo.toml | sed 's/.*"\(.*\)".*/\1/')
+          if [ "${{ inputs.version }}" != "$src" ]; then
+            echo "GAGAL: versi input ${{ inputs.version }} tidak sama dengan crates/legus-cli ($src)"
+            exit 1
+          fi
+
       - name: Buat dan push tag
         run: |
           git config user.name "github-actions[bot]"

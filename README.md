@@ -166,10 +166,15 @@ terakhir, `/rewind` mengembalikan pesan ke sebelum permintaan terakhir,
 
 ## Rilis
 
-`npm-release.yml` berjalan saat tag `v*` didorong. Untuk membuat tag tanpa
-mengetik git, jalankan workflow **Tag rilis** dari tab Actions dengan input
-versi (misal `0.2.0`). Paket diterbitkan setelah kedua biner (Windows dan
-Linux) berhasil dibangun.
+Rilis npm dipicu oleh tag `v*` (`npm-release.yml`). Tag dibuat otomatis:
+setelah CI di `main` hijau, `auto-tag.yml` membandingkan versi di
+`crates/legus-cli/Cargo.toml` dengan tag yang ada. Bila belum ada tag untuk
+versi itu, tag dibuat dan rilis dimulai. Menaikkan versi = merilis.
+
+Untuk merilis versi tertentu di luar alur itu, jalankan workflow **Tag rilis**
+dari tab Actions; versi yang diisi harus sama dengan
+`crates/legus-cli/Cargo.toml`. Paket diterbitkan setelah kedua biner (Windows
+dan Linux) berhasil dibangun.
 
 ## Build
 
