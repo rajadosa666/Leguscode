@@ -588,10 +588,12 @@ fn file_candidates() -> Vec<String> {
     out
 }
 
-const COMMANDS: [(&str, &str); 14] = [
+const COMMANDS: [(&str, &str); 16] = [
     ("/help", "daftar perintah dan tombol"),
     ("/init", "buat AGENTS.md dari isi repo"),
     ("/todos", "daftar tugas dari tool todo"),
+    ("/compact", "ringkas riwayat sesi ini"),
+    ("/stats", "token dan biaya sesi ini"),
     ("/settings", "atur provider, model, dan tampilan"),
     ("/status", "provider, tool, sesi, token"),
     ("/mcp", "daftar server MCP dari legus.json"),
@@ -2190,6 +2192,23 @@ async fn run_inner(
                     app.running = false;
                     app.partial.clear();
                 }
+                UiEvent::Compacted(msgs) => {
+                    let sid = app.session_id.clone();
+                    let _ = sessions.clear_messages(&sid);
+                    for m in &msgs {
+                        let _ = sessions.add_message(&sid, &m.role, &m.content);
+                    }
+                    app.items.clear();
+                    app.chat_cache = None;
+                    for m in &msgs {
+                        if m.role != "system" && m.role != "tool" {
+                            app.push(&m.role, &m.content);
+                        }
+                    }
+                    app.partial.clear();
+                    app.status = "siap".to_string();
+                    app.push("info", &format!("konteks diringkas: {} pesan", msgs.len()));
+                }
                 UiEvent::Messages(msgs) => {
                     let elapsed = app.started.take().map(|t| t.elapsed());
                     // Simpan ke sesi asal permintaan, bukan sesi yang sedang
@@ -2631,6 +2650,68 @@ fn run_command(
                 }
                 _ => app.push("info", "belum ada tugas"),
             }
+        }
+        "/compact" => {
+            if app.running {
+                app.push("info", "tunggu agen selesai sebelum meringkas");
+            } else {
+                let history: Vec<Message> = app
+                    .items
+                    .iter()
+                    .filter(|i| {
+                        i.role != "tool"
+                            && i.role != "info"
+                            && !(i.role == "assistant" && i.text.trim().is_empty())
+                    })
+                    .map(|i| match i.role.as_str() {
+                        "user" => Message::user(&i.text),
+                        _ => Message::assistant(&i.text),
+                    })
+                    .collect();
+                if history.len() < 4 {
+                    app.push("info", "riwayat terlalu pendek untuk diringkas");
+                } else {
+                    let registry2 = registry.clone();
+                    let config2 = config.clone();
+                    let provider = app.provider.clone();
+                    let tx2 = tx.clone();
+                    app.status = "meringkas…".to_string();
+                    tokio::spawn(async move {
+                        match legus_runtime::compact_messages(
+                            Some(&provider),
+                            &registry2,
+                            &config2,
+                            history,
+                        )
+                        .await
+                        {
+                            Ok(msgs) => {
+                                let _ = tx2.send(UiEvent::Compacted(msgs));
+                            }
+                            Err(e) => {
+                                let _ = tx2.send(UiEvent::Status(format!("compact gagal: {e}")));
+                            }
+                        }
+                    });
+                }
+            }
+        }
+        "/stats" => {
+            let count = sessions.message_count(&app.session_id).unwrap_or(0);
+            app.push(
+                "info",
+                &format!(
+                    "sesi     : {}\npesan    : {}\ntoken    : {} (masuk {} / keluar {})\nbiaya    : ${:.4}\nprovider : {}\nmodel    : {}",
+                    app.session_id,
+                    count,
+                    app.usage.total(),
+                    app.usage.prompt_tokens,
+                    app.usage.completion_tokens,
+                    app.usage.cost_usd,
+                    app.provider,
+                    app.model
+                ),
+            );
         }
         "/undo" => match legus_tools::undo_last() {
             Ok(m) => app.push("info", &m),

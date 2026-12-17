@@ -133,6 +133,8 @@ pub enum UiEvent {
     Models(Result<Vec<String>, String>),
     /// Status koneksi server MCP.
     McpStatus(Vec<McpServerStatus>),
+    /// Riwayat yang sudah diringkas lewat `/compact`.
+    Compacted(Vec<Message>),
     /// Minta izin menjalankan perintah shell. TUI membalas lewat `reply`.
     Permission {
         command: String,
@@ -1038,6 +1040,38 @@ pub fn estimate_tokens(messages: &[Message]) -> usize {
         / 4
 }
 
+/// Ringkas riwayat: bagian tengah diganti ringkasan, ekor dipertahankan.
+/// Dipakai perintah `/compact`.
+pub async fn compact_messages(
+    provider_name: Option<&str>,
+    registry: &ProviderRegistry,
+    config: &AppConfig,
+    messages: Vec<Message>,
+) -> Result<Vec<Message>> {
+    let provider = provider_name
+        .and_then(|n| registry.get(n))
+        .or_else(|| registry.default(config))
+        .context("Tidak ada provider yang tersedia")?;
+
+    let chars: usize = messages.iter().map(|m| m.content.chars().count()).sum();
+    if chars < 200 {
+        return Err(anyhow::anyhow!("riwayat terlalu pendek untuk diringkas"));
+    }
+
+    let keep_tail_chars = chars / 2;
+    let Some((sys, middle, tail)) = split_for_compaction(&messages, keep_tail_chars) else {
+        return Err(anyhow::anyhow!("riwayat terlalu pendek untuk diringkas"));
+    };
+    let summary = summarize(provider, &middle).await?;
+
+    let mut next = sys;
+    next.push(Message::user(&format!(
+        "[Ringkasan percakapan sebelumnya]\n{summary}"
+    )));
+    next.extend(tail);
+    Ok(next)
+}
+
 /// Bagi riwayat menjadi (awalan system, tengah, ekor).
 ///
 /// Ekor dipertahankan apa adanya, tengah akan diganti ringkasan. Ekor tidak
@@ -1697,5 +1731,57 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn test_compact_messages_replaces_middle_with_summary() {
+        struct Summarizer;
+        #[async_trait]
+        impl Provider for Summarizer {
+            fn name(&self) -> &str {
+                "sum"
+            }
+            async fn chat_complete(
+                &self,
+                _m: &[Message],
+                _t: &[Tool],
+                _d: Option<DeltaFn<'_>>,
+            ) -> Result<Completion> {
+                Ok(Completion {
+                    text: Some("ringkasan kerja".to_string()),
+                    tool_calls: None,
+                    usage: None,
+                })
+            }
+        }
+
+        let registry = ProviderRegistry::from_providers(vec![Box::new(Summarizer)]);
+        let config = AppConfig {
+            providers: std::collections::HashMap::new(),
+            default_provider: None,
+            max_iterations: None,
+            max_context_tokens: None,
+            compact_at_percent: None,
+            lsp: std::collections::HashMap::new(),
+        };
+
+        let mut messages = vec![Message::system("aturan")];
+        for i in 0..12 {
+            messages.push(Message::user(&format!(
+                "pertanyaan {i} dengan teks cukup panjang"
+            )));
+            messages.push(Message::assistant(
+                "jawaban yang juga cukup panjang untuk diuji",
+            ));
+        }
+
+        let out = compact_messages(Some("sum"), &registry, &config, messages)
+            .await
+            .unwrap();
+        assert!(out
+            .iter()
+            .any(|m| m.content.contains("Ringkasan percakapan sebelumnya")));
+        assert!(out.iter().any(|m| m.content.contains("ringkasan kerja")));
+        assert!(out.len() < 20, "riwayat harus menyusut");
     }
 }

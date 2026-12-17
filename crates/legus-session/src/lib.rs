@@ -210,6 +210,15 @@ impl SessionStore {
         Ok(out)
     }
 
+    /// Jumlah pesan dalam satu sesi.
+    pub fn message_count(&self, session_id: &str) -> Result<i64> {
+        let count = self.conn.query_row(
+            "SELECT COUNT(*) FROM messages WHERE session_id = ?1",
+            params![session_id],
+            |row| row.get(0),
+        )?;
+        Ok(count)
+    }
 }
 
 #[cfg(test)]
@@ -288,6 +297,19 @@ mod tests {
         assert_eq!(msgs[0].content, "halo");
         assert_eq!(msgs[1].role, "assistant");
         assert_eq!(msgs[1].content, "hai juga");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_message_count() {
+        let path = temp_db_path();
+        let mut store = SessionStore::open(&path).unwrap();
+        store.ensure_session("c").unwrap();
+        store.add_message("c", "user", "a").unwrap();
+        store.add_message("c", "assistant", "b").unwrap();
+        assert_eq!(store.message_count("c").unwrap(), 2);
+        store.clear_messages("c").unwrap();
+        assert_eq!(store.message_count("c").unwrap(), 0);
         let _ = std::fs::remove_file(&path);
     }
 

@@ -188,6 +188,10 @@ Perintah khusus: taruh berkas Markdown di `.legus/commands/<nama>.md`, lalu
 belakang). Perintah itu ikut muncul di palette `ctrl+k`. `/init` membuat
 `AGENTS.md` awal dari isi direktori kerja.
 
+`/compact` meringkas riwayat lebih awal, `/stats` menampilkan jumlah pesan,
+token, dan biaya sesi, `/todos` menampilkan daftar tugas yang disimpan tool
+`todo`.
+
 ## Rilis
 
 Rilis npm dipicu oleh tag `v*` (`npm-release.yml`). Tag dibuat otomatis:
