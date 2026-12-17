@@ -181,6 +181,11 @@ Perintah yang dulu ada di CLI kini di TUI: `/undo` membatalkan perubahan berkas
 terakhir, `/rewind` mengembalikan pesan ke sebelum permintaan terakhir,
 `/new` memulai sesi baru.
 
+Perintah khusus: taruh berkas Markdown di `.legus/commands/<nama>.md`, lalu
+`/nama` menjalankan isinya sebagai prompt (argumen setelahnya ditambahkan di
+belakang). Perintah itu ikut muncul di palette `ctrl+k`. `/init` membuat
+`AGENTS.md` awal dari isi direktori kerja.
+
 ## Rilis
 
 Rilis npm dipicu oleh tag `v*` (`npm-release.yml`). Tag dibuat otomatis:

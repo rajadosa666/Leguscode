@@ -200,10 +200,13 @@ struct PaletteState {
 
 impl PaletteState {
     fn build() -> Self {
-        let items = COMMANDS
+        let mut items: Vec<(String, String)> = COMMANDS
             .iter()
             .map(|(c, d)| ((*c).to_string(), (*d).to_string()))
             .collect();
+        for c in legus_config::load_custom_commands() {
+            items.push((c.name, c.description));
+        }
         Self {
             items,
             sel: 0,
@@ -585,8 +588,9 @@ fn file_candidates() -> Vec<String> {
     out
 }
 
-const COMMANDS: [(&str, &str); 12] = [
+const COMMANDS: [(&str, &str); 13] = [
     ("/help", "daftar perintah dan tombol"),
+    ("/init", "buat AGENTS.md dari isi repo"),
     ("/settings", "atur provider, model, dan tampilan"),
     ("/status", "provider, tool, sesi, token"),
     ("/mcp", "daftar server MCP dari legus.json"),
@@ -1274,6 +1278,7 @@ fn handle_modal(
     config: &mut AppConfig,
     registry: &mut Arc<ProviderRegistry>,
     sessions: &mut SessionStore,
+    tools: &Arc<legus_tools::ToolRegistry>,
 ) {
     let Some(mut modal) = app.modals.pop() else { return };
     let mut keep = true;
@@ -1433,7 +1438,7 @@ fn handle_modal(
                     app.input = cmd.clone();
                     app.cursor = app.input.len();
                     keep = false;
-                    run_command(app, sessions, &*registry, config);
+                    run_command(app, sessions, &*registry, config, tx, tools);
                 } else {
                     keep = false;
                 }
@@ -2250,7 +2255,7 @@ fn handle_key(
 
     // Izin shell lebih dulu.
     if !app.modals.is_empty() {
-        handle_modal(app, key, tx, config, registry, sessions);
+        handle_modal(app, key, tx, config, registry, sessions, tools);
         return;
     }
 
@@ -2324,7 +2329,7 @@ fn handle_key(
         KeyCode::Enter => {
             if app.popup.is_some() {
                 if accept_popup(app) {
-                    run_command(app, sessions, &*registry, config);
+                    run_command(app, sessions, &*registry, config, tx, tools);
                 }
             } else if app.running {
                 // Simpan untuk dijalankan setelah agen selesai.
@@ -2335,7 +2340,7 @@ fn handle_key(
                     app.push("info", "prompt masuk antrean");
                 }
             } else if app.input.trim_start().starts_with('/') {
-                run_command(app, sessions, &*registry, config);
+                run_command(app, sessions, &*registry, config, tx, tools);
             } else if !app.input.trim().is_empty() {
                 send_prompt(app, tx, &*registry, config, tools, sessions);
             }
@@ -2343,7 +2348,7 @@ fn handle_key(
         KeyCode::Tab => {
             if app.popup.is_some() {
                 if accept_popup(app) {
-                    run_command(app, sessions, &*registry, config);
+                    run_command(app, sessions, &*registry, config, tx, tools);
                 }
             } else if !app.running {
                 app.mode = match app.mode {
@@ -2505,6 +2510,8 @@ fn run_command(
     sessions: &mut SessionStore,
     registry: &Arc<ProviderRegistry>,
     config: &AppConfig,
+    tx: &mpsc::UnboundedSender<UiEvent>,
+    tools: &Arc<legus_tools::ToolRegistry>,
 ) {
     let text = app.input.trim().to_string();
     let mut parts = text.splitn(2, ' ');
@@ -2600,13 +2607,81 @@ fn run_command(
             Ok(None) => app.push("info", "belum ada titik balik di sesi ini"),
             Err(e) => app.push("info", &format!("{e}")),
         },
+        "/init" => match init_agents_md() {
+            Ok(msg) => app.push("info", &msg),
+            Err(e) => app.push("info", &e),
+        },
         "/undo" => match legus_tools::undo_last() {
             Ok(m) => app.push("info", &m),
             Err(e) => app.push("info", &format!("{e}")),
         },
-        other => app.push("info", &format!("perintah tidak dikenal: {other}")),
+        other => {
+            // Perintah khusus `.legus/commands/<nama>.md`: isinya jadi prompt.
+            if let Some(c) = legus_config::load_custom_commands()
+                .into_iter()
+                .find(|c| c.name == other)
+            {
+                let prompt = if arg.is_empty() {
+                    c.body
+                } else {
+                    format!("{}\n\n{}", c.body.trim_end(), arg)
+                };
+                app.input = prompt;
+                app.cursor = app.input.len();
+                return send_prompt(app, tx, registry, config, tools, sessions);
+            }
+            app.push("info", &format!("perintah tidak dikenal: {other}"));
+        }
     }
     app.reset_input();
+}
+
+/// Tulis AGENTS.md awal bila belum ada.
+fn init_agents_md() -> Result<String, String> {
+    let path = std::path::Path::new("AGENTS.md");
+    if path.exists() {
+        return Err("AGENTS.md sudah ada; tidak ditimpa".to_string());
+    }
+    let body = agents_md(std::path::Path::new("."))?;
+    std::fs::write(path, body).map_err(|e| format!("Gagal menulis AGENTS.md: {e}"))?;
+    Ok("AGENTS.md dibuat; sunting sesuai kebutuhan".to_string())
+}
+
+/// Susun isi AGENTS.md dari daftar isi folder kerja.
+fn agents_md(root: &std::path::Path) -> Result<String, String> {
+    let mut entries: Vec<String> = std::fs::read_dir(root)
+        .map_err(|e| format!("Gagal membaca direktori: {e}"))?
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| !n.starts_with('.'))
+        .collect();
+    entries.sort();
+
+    let mut out = String::from("# Aturan proyek\n\n");
+    out.push_str("Berkas ini dibaca otomatis sebagai bagian system prompt.\n\n");
+    out.push_str("## Struktur\n\n");
+    for name in entries.iter().take(20) {
+        out.push_str(&format!("- `{name}`\n"));
+    }
+
+    out.push_str("\n## Perintah\n\n");
+    let mut found = false;
+    if root.join("Cargo.toml").exists() {
+        out.push_str("- Build: `cargo build`\n- Test: `cargo test`\n");
+        found = true;
+    }
+    if root.join("package.json").exists() {
+        out.push_str("- Install: `npm install`\n- Test: `npm test`\n");
+        found = true;
+    }
+    if root.join("Makefile").exists() {
+        out.push_str("- Build: `make`\n");
+        found = true;
+    }
+    if !found {
+        out.push_str("- (isi perintah build dan test proyek)\n");
+    }
+    Ok(out)
 }
 
 fn send_prompt(
@@ -2804,4 +2879,17 @@ mod tests {
         assert_eq!(scroll_offset(100, 20, u16::MAX), 0);
     }
 
+    #[test]
+    fn test_agents_md_lists_entries_and_commands() {
+        let dir = std::env::temp_dir().join(format!("legus_init_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("Cargo.toml"), "[package]").unwrap();
+
+        let out = agents_md(&dir).unwrap();
+        assert!(out.contains("`Cargo.toml`"), "isi folder ikut tercatat");
+        assert!(out.contains("`src`"));
+        assert!(out.contains("cargo test"), "perintah terdeteksi");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

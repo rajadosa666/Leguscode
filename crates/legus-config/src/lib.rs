@@ -189,6 +189,58 @@ pub fn decide_rule<'a>(
         .map(|(key, action)| (*action, key.as_str()))
 }
 
+/// Satu perintah khusus dari `.legus/commands/<nama>.md`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CustomCommand {
+    /// Nama perintah, termasuk garis miring awal.
+    pub name: String,
+    pub description: String,
+    /// Isi berkas: teks prompt yang dijalankan.
+    pub body: String,
+}
+
+/// Muat perintah khusus dari `.legus/commands/*.md` di direktori kerja.
+pub fn load_custom_commands() -> Vec<CustomCommand> {
+    load_custom_commands_from(std::path::Path::new(".legus/commands"))
+}
+
+/// Versi dengan folder eksplisit (dipakai pengujian).
+pub fn load_custom_commands_from(dir: &std::path::Path) -> Vec<CustomCommand> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("md") {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Ok(body) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        if body.trim().is_empty() {
+            continue;
+        }
+        let description = body
+            .lines()
+            .map(|l| l.trim())
+            .find(|l| !l.is_empty() && !l.starts_with('#'))
+            .unwrap_or("perintah khusus")
+            .to_string();
+        out.push(CustomCommand {
+            name: format!("/{stem}"),
+            description,
+            body,
+        });
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
 /// Konfigurasi keseluruhan Legus, dibaca dari berkas JSON dan/atau environment variable.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
@@ -565,5 +617,22 @@ mod tests {
             decide_rule(&rules, "mcp:context7", ""),
             Some((RuleAction::Allow, "mcp:context7"))
         );
+    }
+
+    #[test]
+    fn test_load_custom_commands() {
+        let dir = std::env::temp_dir().join(format!("legus_cmd_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("review.md"), "# Review\nPeriksa diff terakhir.\n").unwrap();
+        std::fs::write(dir.join("note.txt"), "abaikan").unwrap();
+        std::fs::write(dir.join("kosong.md"), "   \n").unwrap();
+
+        let list = load_custom_commands_from(&dir);
+        assert_eq!(list.len(), 1, "hanya .md yang berisi");
+        assert_eq!(list[0].name, "/review");
+        assert_eq!(list[0].description, "Periksa diff terakhir.");
+        assert!(list[0].body.contains("Review"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
