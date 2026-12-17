@@ -102,6 +102,93 @@ pub fn load_mcp_servers() -> Result<HashMap<String, McpServerConfig>> {
     Ok(root.mcp.map(|m| m.servers).unwrap_or_default())
 }
 
+/// Tindakan untuk satu aturan izin di `legus.json` bagian `permission`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RuleAction {
+    Allow,
+    Ask,
+    Deny,
+}
+
+/// Muat aturan izin dari `legus.json` bagian `permission`.
+///
+/// Kunci berupa nama tool (`bash`, `write`, `git`, `mcp:server`) atau
+/// `tool:pola` untuk mencocokkan argumen, mis. `bash:git *`.
+pub fn load_permission_rules() -> Result<HashMap<String, RuleAction>> {
+    #[derive(Deserialize)]
+    struct Root {
+        #[serde(default)]
+        permission: HashMap<String, RuleAction>,
+    }
+
+    let path = PathBuf::from(CONFIG_FILE);
+    if !path.exists() {
+        return Ok(HashMap::new());
+    }
+    let text = std::fs::read_to_string(&path)
+        .with_context(|| format!("Gagal membaca {path:?}"))?;
+    let root: Root = serde_json::from_str(&text)
+        .with_context(|| format!("Gagal menguraikan {path:?} bagian permission"))?;
+    Ok(root.permission)
+}
+
+/// Cocokkan pola dengan `*` dan `?`; cukup untuk pola perintah shell.
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star: Option<usize> = None;
+    let mut mark = 0usize;
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some(pi);
+            mark = ti;
+            pi += 1;
+        } else if let Some(sp) = star {
+            pi = sp + 1;
+            mark += 1;
+            ti = mark;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Aturan yang berlaku untuk satu panggilan tool.
+///
+/// Pola `tool:...` diperiksa lebih dulu (paling panjang menang), lalu kunci
+/// nama tool. Nilai kedua adalah kunci untuk mengingat izin di satu sesi.
+pub fn decide_rule<'a>(
+    rules: &'a HashMap<String, RuleAction>,
+    tool: &str,
+    detail: &str,
+) -> Option<(RuleAction, &'a str)> {
+    let mut keys: Vec<&String> = rules.keys().collect();
+    keys.sort_by(|a, b| b.len().cmp(&a.len()));
+
+    for key in keys {
+        if let Some(pattern) = key.strip_prefix(tool).and_then(|r| r.strip_prefix(':')) {
+            if wildcard_match(pattern, detail) {
+                if let Some(action) = rules.get(key) {
+                    return Some((*action, key.as_str()));
+                }
+            }
+        }
+    }
+    rules
+        .get_key_value(tool)
+        .map(|(key, action)| (*action, key.as_str()))
+}
+
 /// Konfigurasi keseluruhan Legus, dibaca dari berkas JSON dan/atau environment variable.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
@@ -438,5 +525,45 @@ mod tests {
         };
         assert!(config.provider("test").is_some());
         assert!(config.provider("nonexistent").is_none());
+    }
+
+    #[test]
+    fn test_permission_rule_precedence() {
+        let mut rules = HashMap::new();
+        rules.insert("bash".to_string(), RuleAction::Ask);
+        rules.insert("bash:git *".to_string(), RuleAction::Allow);
+        rules.insert("read".to_string(), RuleAction::Deny);
+
+        assert_eq!(
+            decide_rule(&rules, "bash", "git status"),
+            Some((RuleAction::Allow, "bash:git *"))
+        );
+        assert_eq!(
+            decide_rule(&rules, "bash", "rm -rf /"),
+            Some((RuleAction::Ask, "bash"))
+        );
+        assert_eq!(
+            decide_rule(&rules, "read", "src/main.rs"),
+            Some((RuleAction::Deny, "read"))
+        );
+        assert_eq!(decide_rule(&rules, "write", "x"), None);
+    }
+
+    #[test]
+    fn test_wildcard_match() {
+        assert!(wildcard_match("git *", "git commit -m x"));
+        assert!(wildcard_match("*", "apa saja"));
+        assert!(wildcard_match("n?pm test", "npm test"));
+        assert!(!wildcard_match("git *", "npm test"));
+    }
+
+    #[test]
+    fn test_mcp_rule_key() {
+        let mut rules = HashMap::new();
+        rules.insert("mcp:context7".to_string(), RuleAction::Allow);
+        assert_eq!(
+            decide_rule(&rules, "mcp:context7", ""),
+            Some((RuleAction::Allow, "mcp:context7"))
+        );
     }
 }

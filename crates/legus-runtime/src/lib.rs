@@ -6,7 +6,7 @@ pub type LspPool =
     std::sync::Arc<tokio::sync::Mutex<std::collections::HashMap<String, lsp::LspClient>>>;
 
 use anyhow::{Context, Result};
-use legus_config::AppConfig;
+use legus_config::{AppConfig, RuleAction};
 use serde_json::Value;
 use std::path::Path;
 use legus_provider::{DeltaFn, Message, Provider, ProviderRegistry, Tool, ToolFunction, Usage};
@@ -196,6 +196,40 @@ fn git_mutates(args: &Value) -> bool {
         .and_then(|v| v.as_str())
         .unwrap_or("");
     matches!(sub, "add" | "commit" | "branch")
+}
+
+/// Label perintah untuk kotak izin di TUI.
+fn command_label(name: &str, args: &Value) -> String {
+    if name == "bash" {
+        return args
+            .get("command")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+    }
+    format!(
+        "{name} {}",
+        args.get("path")
+            .and_then(|v| v.as_str())
+            .unwrap_or("(tanpa path)")
+    )
+}
+
+/// Minta izin ke pengguna. Tanpa UI, shell ditolak kecuali preset hurricane.
+async fn ask_permission(
+    tx: Option<&mpsc::UnboundedSender<UiEvent>>,
+    perms: PermissionMode,
+    tool: &str,
+    command: String,
+) -> bool {
+    match tx {
+        Some(tx) => {
+            let (otx, orx) = tokio::sync::oneshot::channel();
+            let _ = tx.send(UiEvent::Permission { command, reply: otx });
+            orx.await.unwrap_or(false)
+        }
+        None => !(tool == "bash" && perms != PermissionMode::Hurricane),
+    }
 }
 
 /// Jalankan tool sinkron tanpa menahan worker runtime bila runtime multi-thread.
@@ -441,6 +475,11 @@ jangan menjalankan perintah shell. Rancang langkah lalu jelaskan rencananya.",
     ));
     let pool: &LspPool = lsp_pool.unwrap_or(&local_pool);
 
+    // Aturan `permission` dari legus.json; kosong berarti ikut preset.
+    let rules = legus_config::load_permission_rules().unwrap_or_default();
+    // Ingat izin per kunci aturan selama satu permintaan berjalan.
+    let mut rule_approved: std::collections::HashSet<String> = std::collections::HashSet::new();
+
     // Klien MCP dimiliki pemanggil (TUI) dan dipakai ulang lintas prompt.
     let mut mcp_owner: std::collections::HashMap<String, (String, McpKind)> =
         std::collections::HashMap::new();
@@ -675,18 +714,22 @@ jangan menjalankan perintah shell. Rancang langkah lalu jelaskan rencananya.",
 
                 // Tool MCP dijalankan runtime karena butuh proses server.
                 if let Some((server, kind)) = mcp_owner.get(&tool_call.name).cloned() {
-                    let mut allowed = mcp_approved.contains(&server) || !perms.asks_shell();
-                    if !allowed {
-                        if let Some(ref tx) = tx {
-                            let (otx, orx) = tokio::sync::oneshot::channel();
-                            let _ = tx.send(UiEvent::Permission {
-                                command: format!("MCP {server}: {}", tool_call.name),
-                                reply: otx,
-                            });
-                            if orx.await.unwrap_or(false) {
-                                mcp_approved.insert(server.clone());
-                                allowed = true;
-                            }
+                    let rule = legus_config::decide_rule(
+                        &rules,
+                        &format!("mcp:{server}"),
+                        &tool_call.name,
+                    );
+                    let by_rule = matches!(rule, Some((RuleAction::Deny, _)));
+                    let mut allowed = match rule {
+                        Some((RuleAction::Deny, _)) => false,
+                        Some((RuleAction::Allow, _)) => true,
+                        _ => mcp_approved.contains(&server) || !perms.asks_shell(),
+                    };
+                    if !allowed && !by_rule && tx.is_some() {
+                        let label = format!("MCP {server}: {}", tool_call.name);
+                        if ask_permission(tx.as_ref(), perms, "mcp", label).await {
+                            mcp_approved.insert(server.clone());
+                            allowed = true;
                         }
                     }
 
@@ -752,6 +795,8 @@ jangan menjalankan perintah shell. Rancang langkah lalu jelaskan rencananya.",
                             Ok(text) => text,
                             Err(e) => format!("MCP error: {e}"),
                         }
+                    } else if by_rule {
+                        "Ditolak aturan izin.".to_string()
                     } else {
                         "Ditolak pengguna.".to_string()
                     };
@@ -769,8 +814,28 @@ jangan menjalankan perintah shell. Rancang langkah lalu jelaskan rencananya.",
                     continue;
                 }
 
-                // Gerbang izin mengikuti preset: breeze/gale/hurricane.
-                let needs_ask = match tool_call.name.as_str() {
+                // Aturan `permission` menang atas preset; tanpa aturan ikut preset.
+                let detail = match tool_call.name.as_str() {
+                    "bash" | "write" | "edit" => tool_call
+                        .arguments
+                        .get(if tool_call.name == "bash" {
+                            "command"
+                        } else {
+                            "path"
+                        })
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(""),
+                    "git" => tool_call
+                        .arguments
+                        .get("args")
+                        .and_then(|v| v.as_array())
+                        .and_then(|a| a.first())
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(""),
+                    _ => "",
+                };
+                let rule = legus_config::decide_rule(&rules, &tool_call.name, detail);
+                let preset_ask = match tool_call.name.as_str() {
                     "bash" => perms.asks_shell(),
                     "write" | "edit" => perms.asks_write(),
                     // git yang mengubah repo ikut aturan tulis, bukan baca.
@@ -778,55 +843,34 @@ jangan menjalankan perintah shell. Rancang langkah lalu jelaskan rencananya.",
                     _ => false,
                 };
 
-                let denied: Option<String> = if needs_ask {
-                    let command = if tool_call.name == "bash" {
-                        tool_call
-                            .arguments
-                            .get("command")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string()
-                    } else {
-                        format!(
-                            "{} {}",
-                            tool_call.name,
-                            tool_call
-                                .arguments
-                                .get("path")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("(tanpa path)")
-                        )
-                    };
-
-                    match tx {
-                        Some(ref tx) => {
-                            let (otx, orx) = tokio::sync::oneshot::channel();
-                            let _ = tx.send(UiEvent::Permission {
-                                command: command.clone(),
-                                reply: otx,
-                            });
-                            if orx.await.unwrap_or(false) {
-                                None
-                            } else {
-                                Some("Ditolak pengguna.".to_string())
-                            }
-                        }
-                        // Tanpa UI tidak ada yang bisa dimintai izin. Shell
-                        // ditolak kecuali preset hurricane; tulis/edit boleh
-                        // karena pengguna menjalankan mode non-interaktif.
-                        None => {
-                            if tool_call.name == "bash" && perms != PermissionMode::Hurricane {
-                                Some(
-                                    "Ditolak: shell butuh izin. Jalankan dengan --permissions hurricane."
-                                        .to_string(),
-                                )
-                            } else {
-                                None
-                            }
-                        }
-                    }
+                let denied: Option<String> = if matches!(rule, Some((RuleAction::Deny, _))) {
+                    Some(format!("Ditolak aturan izin: {}", tool_call.name))
                 } else {
-                    None
+                    let (need_ask, key) = match rule {
+                        Some((RuleAction::Allow, _)) => (false, None),
+                        Some((RuleAction::Ask, key)) => {
+                            (!rule_approved.contains(key), Some(key.to_string()))
+                        }
+                        _ => (preset_ask, None),
+                    };
+                    if need_ask {
+                        let label = command_label(&tool_call.name, &tool_call.arguments);
+                        if ask_permission(tx.as_ref(), perms, &tool_call.name, label).await {
+                            if let Some(key) = key {
+                                rule_approved.insert(key);
+                            }
+                            None
+                        } else if tx.is_none() && tool_call.name == "bash" {
+                            Some(
+                                "Ditolak: shell butuh izin. Jalankan dengan --permissions hurricane."
+                                    .to_string(),
+                            )
+                        } else {
+                            Some("Ditolak pengguna.".to_string())
+                        }
+                    } else {
+                        None
+                    }
                 };
 
                 let result = match denied {

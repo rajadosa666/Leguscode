@@ -124,6 +124,23 @@ diikuti otomatis dan notifikasi `list_changed` memicu muat ulang daftar tool. Is
 tool LSP menjawab bahwa server belum diatur. Riwayat diringkas otomatis saat pemakaian melewati
 `compact_at_percent` (bawaan 80) dari `max_context_tokens` (bawaan 100000).
 
+`permission` opsional: `allow`, `ask`, atau `deny` per nama tool, pola argumen
+(`bash:git *`, `edit:src/*`), atau per server MCP (`mcp:<nama>`). Aturan menang
+atas preset: `allow` melewati pertanyaan, `deny` menolak tanpa bertanya. Izin
+yang disetujui diingat selama satu permintaan berjalan untuk kunci aturan yang
+sama, jadi perintah berulang tidak ditanya lagi.
+
+```json
+{
+  "permission": {
+    "bash": "ask",
+    "bash:git *": "allow",
+    "write": "ask",
+    "read": "allow"
+  }
+}
+```
+
 `legus.json` berisi API key, jadi sudah masuk `.gitignore`.
 
 ## Pemakaian
