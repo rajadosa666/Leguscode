@@ -192,6 +192,17 @@ belakang). Perintah itu ikut muncul di palette `ctrl+k`. `/init` membuat
 token, dan biaya sesi, `/todos` menampilkan daftar tugas yang disimpan tool
 `todo`.
 
+## Non-interaktif
+
+```sh
+legus --print "ringkas README.md"
+legus --print "cari semua todo" --json
+```
+
+Satu prompt tanpa TUI; jawaban ke stdout, pesan disimpan ke sesi yang sama
+dengan TUI (`--session`, `--continue`). Preset izin tetap berlaku, dan tanpa
+TUI `bash` hanya jalan di preset `hurricane`.
+
 ## Rilis
 
 Rilis npm dipicu oleh tag `v*` (`npm-release.yml`). Tag dibuat otomatis:

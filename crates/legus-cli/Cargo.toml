@@ -7,9 +7,14 @@ edition = "2024"
 legus-runtime = { path = "../legus-runtime" }
 legus-tui = { path = "../legus-tui" }
 legus-session = { path = "../legus-session" }
+legus-config = { path = "../legus-config" }
+legus-provider = { path = "../legus-provider" }
+legus-tools = { path = "../legus-tools" }
 clap = { workspace = true, features = ["derive"] }
 anyhow = { workspace = true }
 tokio = { workspace = true }
+serde_json = { workspace = true }
+uuid = { workspace = true, features = ["v4"] }
 
 [[bin]]
 name = "legus"
